@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "run-harbor"
+version = "0.1.0"
+description = "长任务持久运行与恢复"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+run-harbor = "app.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
