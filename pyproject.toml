@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "长任务持久运行与恢复"
 requires-python = ">=3.10"
 dependencies = []
+authors = [{name = "罗之之"}]
 
 [project.scripts]
 run-harbor = "app.cli:main"
