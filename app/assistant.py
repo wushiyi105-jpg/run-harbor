@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
+import uuid
 from pathlib import Path
 
 from . import domain
@@ -306,19 +306,18 @@ class Assistant:
         if data_artifact:
             data = json.loads(Path(data_artifact["path"]).read_text(encoding="utf-8"))
         text = domain.apply_generated_summary(task["name"], draft, data)
-        folder = self.store.data_dir / run_id
-        folder.mkdir(parents=True, exist_ok=True)
-        target = folder / "ai-summary.md"
+        objects = self.store.data_dir / run_id / "objects"
+        objects.mkdir(parents=True, exist_ok=True)
+        target = objects / f"900-{uuid.uuid4().hex[:12]}-ai-summary.md"
         raw = text.encode("utf-8")
-        temp = target.with_suffix(".md.tmp")
-        temp.write_bytes(raw)
-        os.replace(temp, target)
+        target.write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
         existing = self.store.artifact_for_step(run_id, 900, "ai-summary.md")
         if existing:
-            return self.store.refresh_artifact(existing["id"], target, len(raw), hashlib.sha256(raw).hexdigest())
-        artifact = self.store.add_artifact(
-            task["id"], run_id, 900, "ai-summary.md", target, len(raw), hashlib.sha256(raw).hexdigest()
-        )
+            artifact = self.store.refresh_artifact(existing["id"], target, len(raw), digest)
+        else:
+            artifact = self.store.add_artifact(task["id"], run_id, 900, "ai-summary.md", target, len(raw), digest)
+        self.store.cleanup_run_storage(run_id)
         return artifact
 
     # ---------- context and prompts ----------

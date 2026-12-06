@@ -330,6 +330,7 @@ class AssistantTest(unittest.TestCase):
         artifact = assistant.apply_generate(prepared["ai_run"]["id"])
         self.assertEqual(artifact["name"], "ai-summary.md")
         self.assertTrue(Path(artifact["path"]).exists())
+        self.assertIn("objects", Path(artifact["path"]).parts)
         self.assertIn("AI 生成摘要", Path(artifact["path"]).read_text(encoding="utf-8"))
 
     def test_config_masks_key(self):
