@@ -20,17 +20,28 @@ class CrashRecoveryTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _run_and_first_artifact(self):
-        task = self.store.create_task("t", ["a", "b"], 1)
+    def _run_with_old_artifact(self):
+        task = self.store.create_task("t", ["a"], 1)
         run = self.store.create_run(task["id"])
         first = self.store.claim_run(run["id"])
         self.store.start_step(run["id"], 0, first["lease_token"])
         old = self._stage(run["id"], first["lease_token"], 0, "data.json", b'{"version": 1}')
         self.store.finish_step(run["id"], 0, first["lease_token"], 1, 1, {"artifacts": ["data.json"]}, [old])
-        artifact = self.store.list_artifacts(run_id=run["id"])[0]
-        second = self.store.claim_run(run["id"])
-        self.store.start_step(run["id"], 1, second["lease_token"])
-        return run, second["lease_token"], artifact
+        old = self.store.list_artifacts(run_id=run["id"])[0]
+        token = "retry-token"
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "UPDATE runs SET status='running', cursor=0, lease_token=?, lease_until='2999-01-01T00:00:00+00:00',"
+                " finished_at=NULL, last_error=NULL WHERE id=?",
+                (token, run["id"]),
+            )
+            conn.execute(
+                "UPDATE run_steps SET status='running', lease_token=?, finished_at=NULL, output=NULL"
+                " WHERE run_id=? AND idx=0",
+                (token, run["id"]),
+            )
+            conn.execute("UPDATE tasks SET status='running' WHERE id=?", (task["id"],))
+        return run, token, old
 
     def _stage(self, run_id, token, idx, name, content):
         path = self.data / run_id / ".staging" / token / f"{idx}-{name}"
@@ -76,9 +87,9 @@ class CrashRecoveryTest(unittest.TestCase):
             conn.execute("UPDATE runs SET lease_until='2000-01-01T00:00:00+00:00' WHERE id=?", (run_id,))
 
     def test_crash_after_file_replace_before_commit_keeps_old_artifact(self):
-        run, token, old = self._run_and_first_artifact()
-        new = self._stage(run["id"], token, 1, "data.json", b'{"version": 2}')
-        self._crash("publish", run["id"], token, 1, 2, new)
+        run, token, old = self._run_with_old_artifact()
+        new = self._stage(run["id"], token, 0, "data.json", b'{"version": 2}')
+        self._crash("publish", run["id"], token, 0, 1, new)
 
         restarted = Store(self.db, self.data)
         self.assertEqual(len(restarted.list_artifacts(run_id=run["id"])), 1)
@@ -91,7 +102,7 @@ class CrashRecoveryTest(unittest.TestCase):
         self._expire_lease(run["id"])
         claimed = restarted.claim_run(run["id"])
         self.assertEqual(claimed["status"], "running")
-        self.assertEqual(restarted.get_steps(run["id"])[1]["status"], "pending")
+        self.assertEqual(restarted.get_steps(run["id"])[0]["status"], "pending")
         self.assertEqual(restarted.list_artifacts(run_id=run["id"])[0]["path"], old["path"])
         self.assertEqual(list((self.data / run["id"] / ".staging").glob("*")), [])
         objects = list((self.data / run["id"] / "objects").glob("*"))
@@ -103,9 +114,9 @@ class CrashRecoveryTest(unittest.TestCase):
         self.assertEqual(restarted.list_artifacts(run_id=run["id"])[0]["sha256"], old["sha256"])
 
     def test_crash_after_commit_before_cleanup_keeps_new_artifact_and_sweeps_old_object(self):
-        run, token, old = self._run_and_first_artifact()
-        new = self._stage(run["id"], token, 1, "data.json", b'{"version": 2}')
-        self._crash("commit", run["id"], token, 1, 2, new)
+        run, token, old = self._run_with_old_artifact()
+        new = self._stage(run["id"], token, 0, "data.json", b'{"version": 2}')
+        self._crash("commit", run["id"], token, 0, 1, new)
 
         restarted = Store(self.db, self.data)
         self.assertEqual(restarted.get_run(run["id"])["status"], "completed")
