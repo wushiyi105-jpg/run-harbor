@@ -24,14 +24,16 @@ class StoreTest(unittest.TestCase):
             conn.execute("CREATE TABLE records (id TEXT PRIMARY KEY, kind TEXT, payload TEXT, result TEXT, created_at TEXT)")
             conn.execute("INSERT INTO records VALUES ('old', 'durable_run', '{}', '{}', '2026-01-01')")
         store = Store(legacy, Path(self.tmp.name) / "legacy-artifacts")
-        self.assertEqual(store.schema_version(), 3)
+        self.assertEqual(store.schema_version(), 4)
         with sqlite3.connect(legacy) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM records").fetchone()[0], 1)
             run_columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
             pending_columns = {row[1] for row in conn.execute("PRAGMA table_info(pending_ai)")}
+            ai_columns = {row[1] for row in conn.execute("PRAGMA table_info(ai_runs)")}
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue({"lease_until", "heartbeat_at", "previous_run_id", "lease_token", "generation"}.issubset(run_columns))
         self.assertTrue({"config_version", "key_fingerprint", "model", "messages_digest"}.issubset(pending_columns))
+        self.assertIn("active_attempt_id", ai_columns)
         self.assertIn("ai_attempts", tables)
 
     def test_task_run_completion_and_checkpoints(self):
@@ -88,12 +90,22 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(losing["status"], "sending")
         self.assertIsNone(losing["response"])
 
+        attempt = consumed["attempt"]
+        self.store.update_ai_attempt(attempt["id"], "success")
         completed = self.store.update_ai_run(
-            ai["id"], expected_status="sending", status="completed", response={"ok": True}
+            ai["id"],
+            expected_status="sending",
+            expected_attempt_id=attempt["id"],
+            status="completed",
+            response={"ok": True},
         )
         self.assertEqual(completed["status"], "completed")
         late_failure = self.store.update_ai_run(
-            ai["id"], expected_status="sending", status="failed", response={"error": "late"}
+            ai["id"],
+            expected_status="sending",
+            expected_attempt_id=attempt["id"],
+            status="failed",
+            response={"error": "late"},
         )
         self.assertEqual(late_failure["status"], "completed")
         self.assertEqual(late_failure["response"], {"ok": True})
@@ -101,11 +113,107 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.store.get_ai_run(ai["id"])["status"], "completed")
         self.assertEqual(self.store.get_pending_ai(pending["id"])["status"], "used")
 
-        attempt = consumed["attempt"]
-        self.store.update_ai_attempt(attempt["id"], "success")
         self.store.update_ai_attempt(attempt["id"], "failed", "late")
         self.assertEqual(self.store.get_ai_attempt(attempt["id"])["status"], "success")
         self.assertEqual(self.store.count_ai_attempts(), 1)
+
+    def test_old_attempt_cannot_overwrite_next_plan_round(self):
+        task = self.store.create_task("t", ["a"], 1)
+        run = self.store.create_run(task["id"])
+        self.store.set_setting("ai_base_url", "http://model.invalid/v1")
+        self.store.set_setting("ai_model", "demo")
+        self.store.set_setting("ai_key", "enc:demo")
+        self.store.set_setting("ai_key_fingerprint", "fingerprint")
+        self.store.set_setting("ai_config_version", "1")
+        ai = self.store.create_ai_run(
+            task["id"],
+            run["id"],
+            "plan",
+            "awaiting_confirmation",
+            "external",
+            destination="http://model.invalid/v1",
+            request={"messages": [], "model": "demo"},
+            trace=[],
+            config_version=1,
+            key_fingerprint="fingerprint",
+        )
+        scope = {
+            "destination": "http://model.invalid/v1",
+            "model": "demo",
+            "config_version": 1,
+            "key_fingerprint": "fingerprint",
+            "messages": [{"role": "user", "content": "round 1"}],
+        }
+        pending1 = self.store.create_pending_ai(
+            task["id"], ai["id"], "plan", scope["destination"], scope, domain.digest(scope),
+            config_version=1, key_fingerprint="fingerprint", model="demo",
+        )
+        attempt1 = self.store.consume_pending_ai(pending1["id"])["attempt"]
+        self.store.update_ai_attempt(attempt1["id"], "success")
+        waiting = self.store.update_ai_run(
+            ai["id"],
+            expected_status="sending",
+            expected_attempt_id=attempt1["id"],
+            status="awaiting_next",
+            trace=[{"round": 1, "action": "tool"}],
+            response={"next": "confirm_next"},
+        )
+        self.assertEqual(waiting["status"], "awaiting_next")
+        self.assertIsNone(waiting["active_attempt_id"])
+
+        next_scope = dict(scope)
+        next_scope["messages"] = [{"role": "user", "content": "round 2"}]
+        pending2 = self.store.start_plan_round(
+            ai["id"],
+            task["id"],
+            "plan",
+            next_scope["destination"],
+            next_scope,
+            domain.digest(next_scope),
+            config_version=1,
+            key_fingerprint="fingerprint",
+            model="demo",
+            request={"messages": next_scope["messages"], "model": "demo"},
+        )
+        attempt2 = self.store.consume_pending_ai(pending2["id"])["attempt"]
+        sending = self.store.get_ai_run(ai["id"])
+        self.assertEqual(sending["status"], "sending")
+        self.assertEqual(sending["active_attempt_id"], attempt2["id"])
+
+        self.store.update_ai_attempt(attempt1["id"], "failed", "late")
+        self.assertEqual(self.store.get_ai_attempt(attempt1["id"])["status"], "success")
+        late = self.store.update_ai_run(
+            ai["id"],
+            expected_status="sending",
+            expected_attempt_id=attempt1["id"],
+            status="completed",
+            response={"late": True},
+            trace=[{"round": 99}],
+        )
+        self.assertEqual(late["status"], "sending")
+        self.assertEqual(late["active_attempt_id"], attempt2["id"])
+        self.assertEqual(late["trace"], [{"round": 1, "action": "tool"}])
+        self.assertEqual(late["response"], {"next": "confirm_next"})
+
+        self.store.update_ai_attempt(attempt2["id"], "success")
+        done = self.store.update_ai_run(
+            ai["id"],
+            expected_status="sending",
+            expected_attempt_id=attempt2["id"],
+            status="completed",
+            response={"round": 2},
+        )
+        self.assertEqual(done["status"], "completed")
+        self.assertIsNone(done["active_attempt_id"])
+        late_again = self.store.update_ai_run(
+            ai["id"],
+            expected_status="sending",
+            expected_attempt_id=attempt1["id"],
+            status="failed",
+            response={"late": True},
+        )
+        self.assertEqual(late_again["status"], "completed")
+        self.assertEqual(late_again["response"], {"round": 2})
 
     def test_claim_is_exclusive(self):
         task = self.store.create_task("t", ["a"], 1)

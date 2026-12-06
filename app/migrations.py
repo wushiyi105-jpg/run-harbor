@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
-LATEST = 3
+LATEST = 4
 
 SCHEMA_1 = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -169,6 +169,10 @@ CREATE INDEX IF NOT EXISTS idx_ai_attempts_ai ON ai_attempts(ai_run_id, created_
 CREATE INDEX IF NOT EXISTS idx_pending_ai_status ON pending_ai(status, created_at);
 """
 
+SCHEMA_4_COLUMNS = {
+    "ai_runs": (("active_attempt_id", "TEXT"),),
+}
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -203,4 +207,10 @@ def migrate(conn: sqlite3.Connection) -> int:
         conn.execute("UPDATE runs SET generation=0 WHERE generation IS NULL")
         conn.execute("UPDATE pending_ai SET model='' WHERE model IS NULL")
         conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)", (_now(),))
+    if 4 not in applied:
+        for table, columns in SCHEMA_4_COLUMNS.items():
+            for column, definition in columns:
+                _ensure_column(conn, table, column, definition)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_runs_active ON ai_runs(active_attempt_id)")
+        conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (4, ?)", (_now(),))
     return LATEST

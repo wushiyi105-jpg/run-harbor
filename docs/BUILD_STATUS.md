@@ -7,9 +7,11 @@
 | 项 | 状态 | 证据入口 |
 | --- | --- | --- |
 | 任务/运行/步骤领域模型与状态机 | 已实现 | `app/domain.py`、`tests/test_domain.py` |
-| SQLite 版本化迁移 LATEST=3，旧 records 保留 | 已实现 | `app/migrations.py`、`tests/test_store.py` |
+| SQLite 版本化迁移 LATEST=4，旧 records 保留 | 已实现 | `app/migrations.py`、`tests/test_store.py` |
 | 单步执行、检查点、检查点恢复 | 已实现 | `app/engine.py`、`tests/test_engine.py` |
 | 每次领取 fencing token、产物暂存后事务发布 | 已实现 | `app/engine.py`、`app/adapters/sqlite_store.py`、`tests/test_store.py` |
+| AI 当前活动 attempt 绑定、旧轮次迟到写入隔离 | 已实现 | `app/assistant.py`、`app/adapters/sqlite_store.py`、`tests/test_assistant.py`、`tests/test_store.py` |
+| 清理与版本化产物发布共用写锁、AI 摘要原子登记 | 已实现 | `app/adapters/sqlite_store.py`、`tests/test_storage_concurrency.py` |
 | 取消、失败重试、租约中断检测 | 已实现 | `tests/test_store.py` |
 | 重试/恢复事务条件化，防止状态回退 | 已实现 | `tests/test_store.py` |
 | 周报四件产物、单文件下载、任务 ZIP | 已实现 | `app/engine.py`、`tests/test_server.py` |

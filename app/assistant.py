@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import uuid
 from pathlib import Path
 
 from . import domain
@@ -262,9 +261,9 @@ class Assistant:
         task, run, steps, artifacts, checkpoints = self._context(ai["task_id"], ai.get("run_id"))
         messages = self._messages("plan", task, run, steps, artifacts, checkpoints, "", trace=ai.get("trace") or [])
         scope = self._scope(cfg, messages, "plan", task, run)
-        pending = self.store.create_pending_ai(
-            task["id"],
+        pending = self.store.start_plan_round(
             ai["id"],
+            task["id"],
             "plan",
             cfg["base_url"],
             scope,
@@ -272,14 +271,7 @@ class Assistant:
             config_version=cfg["config_version"],
             key_fingerprint=cfg["key_fingerprint"],
             model=cfg["model"],
-        )
-        self.store.update_ai_run(
-            ai["id"],
-            expected_status="awaiting_next",
-            status="awaiting_confirmation",
             request={"messages": messages, "model": cfg["model"]},
-            config_version=cfg["config_version"],
-            key_fingerprint=cfg["key_fingerprint"],
         )
         return {"pending": pending, "ai_run": self.store.get_ai_run(ai["id"])}
 
@@ -306,17 +298,14 @@ class Assistant:
         if data_artifact:
             data = json.loads(Path(data_artifact["path"]).read_text(encoding="utf-8"))
         text = domain.apply_generated_summary(task["name"], draft, data)
-        objects = self.store.data_dir / run_id / "objects"
-        objects.mkdir(parents=True, exist_ok=True)
-        target = objects / f"900-{uuid.uuid4().hex[:12]}-ai-summary.md"
-        raw = text.encode("utf-8")
-        target.write_bytes(raw)
-        digest = hashlib.sha256(raw).hexdigest()
-        existing = self.store.artifact_for_step(run_id, 900, "ai-summary.md")
-        if existing:
-            artifact = self.store.refresh_artifact(existing["id"], target, len(raw), digest)
-        else:
-            artifact = self.store.add_artifact(task["id"], run_id, 900, "ai-summary.md", target, len(raw), digest)
+        artifact = self.store.publish_generated_artifact(
+            task["id"],
+            run_id,
+            900,
+            "ai-summary.md",
+            text,
+            generation=int((run or {}).get("generation") or 0),
+        )
         self.store.cleanup_run_storage(run_id)
         return artifact
 

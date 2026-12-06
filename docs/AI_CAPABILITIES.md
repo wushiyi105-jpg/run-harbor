@@ -62,11 +62,12 @@
 
 1. `prepare` 创建 `ai_runs(status=awaiting_confirmation, mode=external)` 和 `pending_ai(status=pending)`。
 2. 确认页展示：destination（Base URL）、model、字段清单、Key 指纹、配置代际、消息摘要、完整 `messages`、任务/运行 ID、生成时间。
-3. 用户点“确认这次外发”后，`confirm` 在同一事务内核对 pending 摘要、消息摘要、当前 settings 的 URL/模型/Key 指纹/配置代际，消费 pending 并预留下一日预算额度；任一不一致都不发送。
+3. 用户点“确认这次外发”后，`confirm` 在同一事务内核对 pending 摘要、消息摘要、当前 settings 的 URL/模型/Key 指纹/配置代际，消费 pending、预留当日预算并写入 `ai_runs.active_attempt_id`；任一不一致都不发送。
 4. 发送只使用确认时捕获的 URL、模型和加密 Key 快照；确认后再改配置或删 Key 不会影响已经开始的单次请求，但新的确认必须重新预览。HTTP 3xx 重定向直接拒绝，不跟随。
-5. 规划每轮 `prepare_plan_round` 新建一条 pending，确认页展示新增的工具观察；不能复用上一轮确认。
-6. 模型调用失败/解析失败：AI 运行标 `failed`，尝试记录标 `failed`，错误写入 `response.error`，任务数据不变；用户可重新准备。
-7. 取消确认：`cancel_pending` 把 pending 标 `cancelled`，不写尝试记录、不占每日预算。
+5. 规划每轮 `prepare_plan_round` 新建一条 pending，确认页展示新增的工具观察；不能复用上一轮确认。pending 创建与 `awaiting_next → awaiting_confirmation` 在同一个事务内完成。
+6. 模型回包、解析失败、工具失败和工具轨迹都按当前 `active_attempt_id` 条件写入；旧轮次迟到回包/失败、重复确认在 AI 已进入下一轮或终态后为 no-op。
+7. 模型调用失败/解析失败：AI 运行标 `failed`，尝试记录标 `failed`，错误写入 `response.error`，任务数据不变；用户可重新准备。
+8. 取消确认：`cancel_pending` 把 pending 标 `cancelled`，不写尝试记录、不占每日预算。
 
 ## 每日预算
 

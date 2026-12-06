@@ -40,11 +40,13 @@ class Store:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 10000")
-        conn.execute("PRAGMA journal_mode = WAL")
         return conn
 
     def _init(self):
         with self._conn() as conn:
+            # WAL is persistent for the database; setting it on every new
+            # connection would compete with an in-flight writer.
+            conn.execute("PRAGMA journal_mode = WAL")
             migrate(conn)
 
     def schema_version(self) -> int:
@@ -249,9 +251,10 @@ class Store:
     def finish_step(self, run_id, idx, token, cursor, checkpoint_every, output, artifacts=None):
         """Commit a step and publish only artifacts written under this lease.
 
-        Files are moved into place inside the same SQLite transaction.  If the
-        transaction loses a race, the files are restored or removed and no
-        artifact row is visible to the workbench.
+        Artifact files become immutable versioned objects while this write
+        transaction is held.  If the transaction loses a race, the newly
+        published objects are removed; previously committed rows and files are
+        left untouched.
         """
         artifacts = artifacts or []
         now = _now()
@@ -633,52 +636,69 @@ class Store:
             except OSError:
                 pass
 
-    def cleanup_run_storage(self, run_id, keep_token=None):
+    def cleanup_run_storage(self, run_id, keep_token=None, after_snapshot=None):
         """Remove unreferenced objects, stale staging dirs and legacy temp files.
 
-        Referenced artifact paths are never touched.  A live lease is preserved
-        unless the caller explicitly passes a newer token.
+        The whole sweep holds SQLite's write lock.  ``finish_step`` and
+        ``publish_generated_artifact`` also publish files and register their
+        rows inside one write transaction, so a cleanup that starts before a
+        publish cannot see or delete that publish's not-yet-committed object;
+        a cleanup that starts after a publish sees the committed path and keeps
+        it.  Referenced artifact paths are never touched.  A live lease is
+        preserved unless the caller explicitly passes a newer token.
+
+        ``after_snapshot`` is an optional test/coordination hook invoked after
+        the reference snapshot is read and before anything is deleted.  Normal
+        callers omit it.
         """
         folder = self.data_dir / run_id
         if not folder.exists():
             return
         with self._conn() as conn:
-            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-            if keep_token is None and run and run["status"] == "running" and self._lease_valid(run, _now()):
-                keep_token = run["lease_token"]
-            rows = conn.execute("SELECT path FROM artifacts WHERE run_id=?", (run_id,)).fetchall()
-        referenced = {Path(row["path"]).resolve() for row in rows if row["path"]}
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+                if keep_token is None and run and run["status"] == "running" and self._lease_valid(run, _now()):
+                    keep_token = run["lease_token"]
+                rows = conn.execute("SELECT path FROM artifacts WHERE run_id=?", (run_id,)).fetchall()
+                referenced = {Path(row["path"]).resolve() for row in rows if row["path"]}
+                if after_snapshot is not None:
+                    after_snapshot()
 
-        staging = folder / ".staging"
-        if staging.exists():
-            for entry in staging.iterdir():
-                if keep_token and entry.name == keep_token:
-                    continue
-                try:
-                    if entry.is_dir():
-                        shutil.rmtree(entry, ignore_errors=True)
-                    elif entry.is_file():
-                        entry.unlink()
-                except OSError:
-                    pass
+                staging = folder / ".staging"
+                if staging.exists():
+                    for entry in staging.iterdir():
+                        if keep_token and entry.name == keep_token:
+                            continue
+                        try:
+                            if entry.is_dir():
+                                shutil.rmtree(entry, ignore_errors=True)
+                            elif entry.is_file():
+                                entry.unlink()
+                        except OSError:
+                            pass
 
-        objects = folder / "objects"
-        if objects.exists():
-            for entry in objects.iterdir():
-                if entry.is_file() and entry.resolve() not in referenced:
-                    try:
-                        entry.unlink()
-                    except OSError:
-                        pass
+                objects = folder / "objects"
+                if objects.exists():
+                    for entry in objects.iterdir():
+                        if entry.is_file() and entry.resolve() not in referenced:
+                            try:
+                                entry.unlink()
+                            except OSError:
+                                pass
 
-        for entry in folder.iterdir():
-            if entry.name in (".staging", "objects"):
-                continue
-            if entry.is_file() and entry.resolve() not in referenced:
-                try:
-                    entry.unlink()
-                except OSError:
-                    pass
+                for entry in folder.iterdir():
+                    if entry.name in (".staging", "objects"):
+                        continue
+                    if entry.is_file() and entry.resolve() not in referenced:
+                        try:
+                            entry.unlink()
+                        except OSError:
+                            pass
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
     def get_checkpoints(self, run_id):
         with self._conn() as conn:
@@ -729,6 +749,83 @@ class Store:
                 (str(path), int(size), sha256, artifact_id),
             )
         return self.get_artifact(artifact_id)
+
+    def publish_generated_artifact(
+        self,
+        task_id,
+        run_id,
+        step_index,
+        name,
+        content,
+        lease_token=None,
+        generation=0,
+    ):
+        """Write one generated object and register it in the same transaction.
+
+        The file is written to a unique object path while the SQLite write lock
+        is held.  ``cleanup_run_storage`` takes the same lock around its
+        reference snapshot and deletions, so it can neither miss this object
+        after publication nor delete it before the row is visible.
+        """
+        if not name or name in (".", "..") or Path(name).name != name or "/" in name or "\\" in name:
+            raise ValueError("产物名称无效")
+        raw = content if isinstance(content, bytes) else str(content).encode("utf-8")
+        target = None
+        temp = None
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+                if not run or run["task_id"] != task_id:
+                    raise ValueError("运行不存在或不属于当前任务")
+                objects = self.data_dir / run_id / "objects"
+                objects.mkdir(parents=True, exist_ok=True)
+                target = objects / f"{int(step_index)}-{uuid.uuid4().hex[:12]}-{name}"
+                temp = objects / f".tmp-{uuid.uuid4().hex}"
+                temp.write_bytes(raw)
+                os.replace(temp, target)
+                digest = hashlib.sha256(raw).hexdigest()
+                existing = conn.execute(
+                    "SELECT * FROM artifacts WHERE run_id=? AND step_index=? AND name=?",
+                    (run_id, int(step_index), name),
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        "UPDATE artifacts SET path=?, bytes=?, sha256=?, lease_token=?, generation=? WHERE id=?",
+                        (str(target), len(raw), digest, lease_token, int(generation), existing["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO artifacts"
+                        " (id, run_id, task_id, step_index, name, path, bytes, sha256, created_at, lease_token, generation)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            uuid.uuid4().hex[:12],
+                            run_id,
+                            task_id,
+                            int(step_index),
+                            name,
+                            str(target),
+                            len(raw),
+                            digest,
+                            _now(),
+                            lease_token,
+                            int(generation),
+                        ),
+                    )
+                self._event(conn, f"产物已登记：{name}", task_id=task_id, run_id=run_id)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                for path in (temp, target):
+                    if path is not None:
+                        try:
+                            if path.exists():
+                                path.unlink()
+                        except OSError:
+                            pass
+                raise
+        return self.artifact_for_step(run_id, step_index, name)
 
     def get_artifact(self, artifact_id):
         with self._conn() as conn:
@@ -831,29 +928,114 @@ class Store:
         key_fingerprint="",
         model="",
     ):
+        with self._conn() as conn:
+            pending_id = self._insert_pending_ai_tx(
+                conn,
+                task_id,
+                ai_run_id,
+                capability,
+                destination,
+                scope,
+                digest,
+                config_version=config_version,
+                key_fingerprint=key_fingerprint,
+                model=model,
+            )
+            conn.commit()
+        return self.get_pending_ai(pending_id)
+
+    def _insert_pending_ai_tx(
+        self,
+        conn,
+        task_id,
+        ai_run_id,
+        capability,
+        destination,
+        scope,
+        digest,
+        config_version=0,
+        key_fingerprint="",
+        model="",
+    ):
         pending_id = uuid.uuid4().hex[:12]
         messages_digest = domain.digest(scope.get("messages") or [])
+        conn.execute(
+            "INSERT INTO pending_ai"
+            " (id, task_id, ai_run_id, capability, destination, scope, digest, status, created_at,"
+            " config_version, key_fingerprint, model, messages_digest)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+            (
+                pending_id,
+                task_id,
+                ai_run_id,
+                capability,
+                destination,
+                json.dumps(scope, ensure_ascii=False),
+                digest,
+                _now(),
+                int(config_version),
+                str(key_fingerprint or ""),
+                str(model or ""),
+                messages_digest,
+            ),
+        )
+        return pending_id
+
+    def start_plan_round(
+        self,
+        ai_id,
+        task_id,
+        capability,
+        destination,
+        scope,
+        digest,
+        config_version=0,
+        key_fingerprint="",
+        model="",
+        request=None,
+    ):
+        """Atomically create one pending plan round and reopen its AI run.
+
+        A prior round must have reached ``awaiting_next`` with no active attempt.
+        Creating the receipt and moving to ``awaiting_confirmation`` happen in one
+        write transaction, so a stale round can never leave an orphan receipt.
+        """
         with self._conn() as conn:
-            conn.execute(
-                "INSERT INTO pending_ai"
-                " (id, task_id, ai_run_id, capability, destination, scope, digest, status, created_at,"
-                " config_version, key_fingerprint, model, messages_digest)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+            conn.execute("BEGIN IMMEDIATE")
+            ai = conn.execute("SELECT * FROM ai_runs WHERE id=?", (ai_id,)).fetchone()
+            if not ai or ai["task_id"] != task_id or ai["capability"] != capability or capability != "plan":
+                conn.rollback()
+                raise ValueError("规划任务不存在或不属于当前任务")
+            if ai["status"] != "awaiting_next" or ai["active_attempt_id"] is not None:
+                conn.rollback()
+                raise ValueError("当前规划没有待继续的模型轮次")
+            pending_id = self._insert_pending_ai_tx(
+                conn,
+                task_id,
+                ai_id,
+                capability,
+                destination,
+                scope,
+                digest,
+                config_version=config_version,
+                key_fingerprint=key_fingerprint,
+                model=model,
+            )
+            changed = conn.execute(
+                "UPDATE ai_runs SET status='awaiting_confirmation', request=?, config_version=?,"
+                " key_fingerprint=?, active_attempt_id=NULL"
+                " WHERE id=? AND status='awaiting_next' AND active_attempt_id IS NULL",
                 (
-                    pending_id,
-                    task_id,
-                    ai_run_id,
-                    capability,
-                    destination,
-                    json.dumps(scope, ensure_ascii=False),
-                    digest,
-                    _now(),
+                    json.dumps(request, ensure_ascii=False) if request is not None else None,
                     int(config_version),
                     str(key_fingerprint or ""),
-                    str(model or ""),
-                    messages_digest,
+                    ai_id,
                 ),
             )
+            if changed.rowcount != 1:
+                conn.rollback()
+                raise ValueError("规划轮次已变化，不能创建下一轮确认")
+            conn.commit()
         return self.get_pending_ai(pending_id)
 
     def get_pending_ai(self, pending_id):
@@ -882,7 +1064,11 @@ class Store:
             conn.execute("UPDATE pending_ai SET status='cancelled', used_at=? WHERE id=?", (_now(), pending_id))
             ai = conn.execute("SELECT status FROM ai_runs WHERE id=?", (row["ai_run_id"],)).fetchone()
             if ai and ai["status"] == "awaiting_confirmation":
-                conn.execute("UPDATE ai_runs SET status='cancelled', finished_at=? WHERE id=?", (_now(), row["ai_run_id"]))
+                conn.execute(
+                    "UPDATE ai_runs SET status='cancelled', active_attempt_id=NULL, finished_at=?"
+                    " WHERE id=? AND status='awaiting_confirmation' AND active_attempt_id IS NULL",
+                    (_now(), row["ai_run_id"]),
+                )
             conn.commit()
         return self.get_pending_ai(pending_id)
 
@@ -915,8 +1101,8 @@ class Store:
                 conn.rollback()
                 return self.get_ai_run(row["ai_run_id"] or "")
             conn.execute(
-                "UPDATE ai_runs SET status='invalidated', response=?, finished_at=?"
-                " WHERE id=? AND status='awaiting_confirmation'",
+                "UPDATE ai_runs SET status='invalidated', active_attempt_id=NULL, response=?, finished_at=?"
+                " WHERE id=? AND status='awaiting_confirmation' AND active_attempt_id IS NULL",
                 (json.dumps({"error": str(error)[:700]}, ensure_ascii=False), now, row["ai_run_id"]),
             )
             conn.commit()
@@ -981,6 +1167,9 @@ class Store:
             if not ai or ai["status"] != "awaiting_confirmation":
                 conn.rollback()
                 raise ValueError("该 AI 任务当前不可确认")
+            if ai["active_attempt_id"]:
+                conn.rollback()
+                raise ValueError("该 AI 任务已有发送中的请求")
             if int(ai["config_version"] or 0) != current_version or (ai["key_fingerprint"] or "") != current_fingerprint:
                 conn.rollback()
                 raise ValueError("AI 任务配置代际已变化，不能发送")
@@ -1008,7 +1197,14 @@ class Store:
                 ),
             )
             conn.execute("UPDATE pending_ai SET status='used', used_at=? WHERE id=?", (_now(), pending_id))
-            conn.execute("UPDATE ai_runs SET status='sending' WHERE id=?", (row["ai_run_id"],))
+            changed = conn.execute(
+                "UPDATE ai_runs SET status='sending', active_attempt_id=?"
+                " WHERE id=? AND status='awaiting_confirmation' AND active_attempt_id IS NULL",
+                (attempt_id, row["ai_run_id"]),
+            )
+            if changed.rowcount != 1:
+                conn.rollback()
+                raise ValueError("AI 任务状态已变化，不能发送")
             conn.commit()
         return {
             "pending": self.get_pending_ai(pending_id),
@@ -1034,12 +1230,18 @@ class Store:
             row = conn.execute("SELECT * FROM ai_attempts WHERE id=?", (attempt_id,)).fetchone()
         return dict(row) if row else None
 
-    def update_ai_attempt(self, attempt_id, status, error=None, expected_status="started"):
-        with self._conn() as conn:
-            conn.execute(
-                "UPDATE ai_attempts SET status=?, finished_at=?, error=? WHERE id=? AND status=?",
-                (status, _now(), str(error)[:700] if error else None, attempt_id, expected_status),
+    def update_ai_attempt(self, attempt_id, status, error=None, expected_status="started", require_active=True):
+        """Finalize one attempt only while it is the AI run's active generation."""
+        where = "id=? AND status=?"
+        values = [status, _now(), str(error)[:700] if error else None, attempt_id, expected_status]
+        if require_active:
+            where += (
+                " AND EXISTS (SELECT 1 FROM ai_runs r"
+                " WHERE r.id=ai_attempts.ai_run_id AND r.status='sending'"
+                " AND r.active_attempt_id=ai_attempts.id)"
             )
+        with self._conn() as conn:
+            conn.execute(f"UPDATE ai_attempts SET status=?, finished_at=?, error=? WHERE {where}", values)
         return self.get_ai_attempt(attempt_id)
 
     def create_ai_run(
@@ -1102,6 +1304,14 @@ class Store:
                 value = json.dumps(value, ensure_ascii=False) if value is not None else None
             clauses.append(f"{key}=?")
             values.append(value)
+        if "status" in fields and fields["status"] in (
+            "completed",
+            "failed",
+            "awaiting_next",
+            "invalidated",
+            "cancelled",
+        ):
+            clauses.append("active_attempt_id=NULL")
         if not clauses:
             return self.get_ai_run(ai_id)
         where = "id=?"
@@ -1110,7 +1320,9 @@ class Store:
             where += " AND status=?"
             values.append(expected_status)
         if expected_attempt_id is not None:
-            where += " AND EXISTS (SELECT 1 FROM ai_attempts WHERE id=? AND ai_run_id=ai_runs.id)"
+            # The attempt must be the current active generation, not merely a
+            # historical attempt belonging to the same AI run.
+            where += " AND active_attempt_id=?"
             values.append(expected_attempt_id)
         with self._conn() as conn:
             conn.execute(f"UPDATE ai_runs SET {', '.join(clauses)} WHERE {where}", values)

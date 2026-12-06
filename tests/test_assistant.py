@@ -167,6 +167,82 @@ class AssistantTest(unittest.TestCase):
         self.assertEqual(self.store.get_pending_ai(prepared["pending"]["id"])["status"], "used")
         self.assertEqual(self.store.count_ai_attempts(), 1)
 
+    def test_stale_plan_attempt_cannot_overwrite_next_round(self):
+        model = _FakeModel([
+            {"action": "tool", "tool": "task_snapshot", "args": {"task_id": self.task["id"]}, "summary": "先看任务"},
+            {"action": "finish", "summary": "信息足够"},
+        ])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        prepared = assistant.prepare("plan", self.task["id"])
+        first = assistant.confirm(prepared["pending"]["id"])
+        self.assertEqual(first["ai_run"]["status"], "awaiting_next")
+        with sqlite3.connect(Path(self.tmp.name) / "app.db") as conn:
+            first_row = conn.execute("SELECT * FROM ai_attempts ORDER BY created_at").fetchone()
+        attempt1 = {"id": first_row[0], "status": first_row[8]}
+
+        next_round = assistant.prepare_plan_round(first["ai_run"]["id"])
+        entered = threading.Event()
+        release = threading.Event()
+        model.handler.entered = entered
+        model.handler.release = release
+        outcomes = []
+        errors = []
+
+        def run():
+            try:
+                outcomes.append(assistant.confirm(next_round["pending"]["id"]))
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        worker = threading.Thread(target=run)
+        worker.start()
+        self.assertTrue(entered.wait(5))
+        with sqlite3.connect(Path(self.tmp.name) / "app.db") as conn:
+            second_row = conn.execute(
+                "SELECT * FROM ai_attempts WHERE status='started' ORDER BY created_at DESC"
+            ).fetchone()
+        attempt2 = {"id": second_row[0], "status": second_row[8]}
+        self.assertNotEqual(attempt1["id"], attempt2["id"])
+
+        self.store.update_ai_attempt(attempt1["id"], "failed", "late failure")
+        late = self.store.update_ai_run(
+            first["ai_run"]["id"],
+            expected_status="sending",
+            expected_attempt_id=attempt1["id"],
+            status="completed",
+            response={"late": True},
+            trace=[{"round": 99}],
+        )
+        self.assertEqual(late["status"], "sending")
+        self.assertEqual(late["active_attempt_id"], attempt2["id"])
+        self.assertEqual(late["response"], {"next": "confirm_next"})
+        self.assertEqual(late["trace"], first["trace"])
+
+        release.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(outcomes), 1)
+        done = outcomes[0]["ai_run"]
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(len(done["trace"]), 2)
+        self.assertEqual(len(model.requests), 2)
+        self.assertEqual(self.store.count_ai_attempts(), 2)
+        self.assertEqual(self.store.get_ai_attempt(attempt1["id"])["status"], "success")
+        self.assertEqual(self.store.get_ai_attempt(attempt2["id"])["status"], "success")
+
+        self.store.update_ai_attempt(attempt1["id"], "failed", "late after completion")
+        late_again = self.store.update_ai_run(
+            first["ai_run"]["id"],
+            expected_status="sending",
+            expected_attempt_id=attempt1["id"],
+            status="failed",
+            response={"late": True},
+        )
+        self.assertEqual(late_again["status"], "completed")
+        self.assertEqual(late_again["response"], {"stop_reason": "model_finished"})
+
     def test_config_change_after_preview_rejects_send(self):
         model = _FakeModel([self._judge_response()])
         self.addCleanup(model.close)
