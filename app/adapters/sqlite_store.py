@@ -504,12 +504,12 @@ class Store:
             conn.commit()
         return self._pending_row(row)
 
-    def create_ai_run(self, task_id, run_id, capability, status, mode, destination=None, request=None, trace=None):
+    def create_ai_run(self, task_id, run_id, capability, status, mode, destination=None, request=None, trace=None, response=None):
         ai_id = uuid.uuid4().hex[:12]
         with self._conn() as conn:
             conn.execute(
                 "INSERT INTO ai_runs (id, task_id, run_id, capability, status, mode, destination, request, response, trace, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)",
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     ai_id,
                     task_id,
@@ -519,6 +519,7 @@ class Store:
                     mode,
                     destination,
                     json.dumps(request, ensure_ascii=False) if request is not None else None,
+                    json.dumps(response, ensure_ascii=False) if response is not None else None,
                     json.dumps(trace, ensure_ascii=False) if trace is not None else None,
                     _now(),
                 ),

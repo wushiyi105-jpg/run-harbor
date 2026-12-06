@@ -150,7 +150,17 @@ class Assistant:
                     ai["id"], status="completed", trace=trace, response={"stop_reason": "model_finished"}, finished_at=domain.now_iso()
                 )
             else:
-                observation = self._run_tool(checked["tool"], checked.get("args") or {}, ai)
+                try:
+                    observation = self._run_tool(checked["tool"], checked.get("args") or {}, ai)
+                except Exception as exc:  # noqa: BLE001 - a rejected tool call is persisted
+                    self.store.update_ai_run(
+                        ai["id"],
+                        status="failed",
+                        response={"error": str(exc)[:700]},
+                        trace=trace,
+                        finished_at=domain.now_iso(),
+                    )
+                    raise AssistantError(str(exc)) from None
                 trace[-1]["observation"] = observation
                 if len(trace) >= 3:
                     trace[-1]["stop_reason"] = "max_rounds"

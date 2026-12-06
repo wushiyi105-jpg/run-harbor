@@ -112,7 +112,8 @@ class Engine:
         for step in self.store.get_steps(run_id):
             if domain.step_handler(step["name"]) == handler:
                 return step["idx"]
-        raise ValueError(f"未找到 {handler} 步骤")
+        labels = {"data": "数据", "summary": "摘要", "report": "报告"}
+        raise ValueError(f"未找到{labels.get(handler, handler)}步骤")
 
     def _write_artifact(self, task_id, run_id, step_index, name, payload, suffix=None):
         existing = self.store.artifact_for_step(run_id, step_index, name)
