@@ -2,7 +2,8 @@
 
 The engine intentionally runs one step per invocation.  The HTTP workbench and
 the CLI worker call it; no hidden daemon is required to keep the state machine
-honest.
+honest.  Every invocation claims a fresh fencing token.  Artifacts are written
+to a staging directory and become visible only when the matching step commits.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 
 from . import domain
@@ -26,28 +28,39 @@ class Engine:
         run = self.store.get_run(run_id)
         if not run:
             raise ValueError("运行不存在")
-        self.store.claim_run(run_id, lease_seconds=60)
+        run = self.store.claim_run(run_id, lease_seconds=60)
+        token = run["lease_token"]
         steps = self.store.get_steps(run_id)
         pending = domain.next_step(steps)
         if pending is None:
-            self.store.finish_step(run_id, len(steps) - 1, len(steps), 1, {"artifacts": []}, self._checkpoint_state(run_id, len(steps)))
+            return self.store.complete_run(run_id, token)
+        step = self.store.start_step(run_id, pending["idx"], token)
+        if step["status"] == "done":
             return self.store.get_run(run_id)
-        step = self.store.start_step(run_id, pending["idx"])
+        staged = []
         try:
-            output = self._execute_step(run_id, step, steps)
+            output, staged = self._execute_step(run_id, step, steps, token)
         except Exception as exc:
-            self.store.fail_step(run_id, step["idx"], str(exc) or exc.__class__.__name__)
+            self._cleanup_staged(staged)
+            self._cleanup_token(run_id, token)
+            self.store.fail_step(run_id, step["idx"], token, str(exc) or exc.__class__.__name__)
             raise
         task = self.store.get_task(run["task_id"])
         cursor = step["idx"] + 1
-        return self.store.finish_step(
-            run_id,
-            step["idx"],
-            cursor,
-            task["checkpoint_every"],
-            output,
-            self._checkpoint_state(run_id, cursor),
-        )
+        try:
+            return self.store.finish_step(
+                run_id,
+                step["idx"],
+                token,
+                cursor,
+                task["checkpoint_every"],
+                output,
+                staged,
+            )
+        except Exception:
+            self._cleanup_staged(staged)
+            self._cleanup_token(run_id, token)
+            raise
 
     def advance_to_end(self, run_id, limit=30):
         result = None
@@ -57,29 +70,29 @@ class Engine:
                 break
         return result
 
-    def _execute_step(self, run_id, step, steps):
+    def _execute_step(self, run_id, step, steps, token):
         run = self.store.get_run(run_id)
         task = self.store.get_task(run["task_id"])
         handler = domain.step_handler(step["name"])
         artifacts = []
         if handler == "data":
             data = domain.sample_weekly_data(task["name"])
-            artifacts.append(self._write_artifact(task["id"], run_id, step["idx"], "weekly-data.json", data))
+            artifacts.append(self._stage_artifact(run_id, token, step["idx"], "weekly-data.json", data))
         elif handler == "summary":
             data = self._read_data(run_id)
             summary = domain.local_summary(task["name"], data)
             artifacts.append(
-                self._write_artifact(task["id"], run_id, step["idx"], "weekly-summary.md", summary["markdown"].encode("utf-8"), ".md")
+                self._stage_artifact(run_id, token, step["idx"], "weekly-summary.md", summary["markdown"].encode("utf-8"), ".md")
             )
         elif handler == "report":
             data = self._read_data(run_id)
             summary = self._read_summary(run_id)
             report, manifest = domain.build_report(task["name"], data, summary)
             artifacts.append(
-                self._write_artifact(task["id"], run_id, step["idx"], "weekly-report.md", report.encode("utf-8"), ".md")
+                self._stage_artifact(run_id, token, step["idx"], "weekly-report.md", report.encode("utf-8"), ".md")
             )
             artifacts.append(
-                self._write_artifact(task["id"], run_id, step["idx"], "weekly-report.json", manifest)
+                self._stage_artifact(run_id, token, step["idx"], "weekly-report.json", manifest)
             )
         else:
             note = {
@@ -88,13 +101,13 @@ class Engine:
                 "at": domain.now_iso(),
             }
             artifacts.append(
-                self._write_artifact(task["id"], run_id, step["idx"], f"step-{step['idx'] + 1}-note.json", note)
+                self._stage_artifact(run_id, token, step["idx"], f"step-{step['idx'] + 1}-note.json", note)
             )
         return {
             "handler": handler,
             "artifacts": [item["name"] for item in artifacts],
             "finished_at": domain.now_iso(),
-        }
+        }, artifacts
 
     def _read_data(self, run_id):
         item = self.store.artifact_for_step(run_id, self._find_step_index(run_id, "data"), "weekly-data.json")
@@ -115,33 +128,33 @@ class Engine:
         labels = {"data": "数据", "summary": "摘要", "report": "报告"}
         raise ValueError(f"未找到{labels.get(handler, handler)}步骤")
 
-    def _write_artifact(self, task_id, run_id, step_index, name, payload, suffix=None):
-        existing = self.store.artifact_for_step(run_id, step_index, name)
-        if existing and Path(existing["path"]).exists():
-            return existing
-        folder = self.store.data_dir / run_id
+    def _stage_artifact(self, run_id, token, step_index, name, payload, suffix=None):
+        folder = self.store.data_dir / run_id / ".staging" / token
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / name
+        target = folder / f"{step_index}-{name}"
         raw = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         temp = target.with_suffix(target.suffix + ".tmp")
         temp.write_bytes(raw)
         os.replace(temp, target)
-        digest = hashlib.sha256(raw).hexdigest()
-        if existing:
-            return self.store.refresh_artifact(existing["id"], target, len(raw), digest)
-        return self.store.add_artifact(task_id, run_id, step_index, name, target, len(raw), digest)
-
-    def _checkpoint_state(self, run_id, cursor):
-        run = self.store.get_run(run_id)
-        steps = self.store.get_steps(run_id)
         return {
-            "run_id": run_id,
-            "task_id": run["task_id"],
-            "cursor": cursor,
-            "steps": [{"idx": s["idx"], "name": s["name"], "status": s["status"]} for s in steps],
-            "artifacts": [
-                {"name": a["name"], "sha256": a["sha256"], "bytes": a["bytes"]}
-                for a in self.store.list_artifacts(run_id=run_id)
-            ],
-            "saved_at": domain.now_iso(),
+            "name": name,
+            "staging_path": str(target),
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
         }
+
+    def _cleanup_staged(self, staged):
+        for item in staged:
+            path = Path(str(item.get("staging_path") or ""))
+            try:
+                if path.exists():
+                    path.unlink()
+                parent = path.parent
+                if parent.exists() and not any(parent.iterdir()):
+                    parent.rmdir()
+            except OSError:
+                pass
+
+    def _cleanup_token(self, run_id, token):
+        folder = self.store.data_dir / run_id / ".staging" / token
+        shutil.rmtree(folder, ignore_errors=True)

@@ -50,6 +50,20 @@ class EngineTest(unittest.TestCase):
         payload = json.loads(Path(artifact["path"]).read_text(encoding="utf-8"))
         self.assertIn("没有专用业务处理器", payload["note"])
 
+    def test_staged_artifact_is_invisible_until_step_commits(self):
+        task = self.store.create_task("t", ["拉取数据"], 1)
+        run = self.store.create_run(task["id"])
+        claimed = self.store.claim_run(run["id"])
+        token = claimed["lease_token"]
+        self.store.start_step(run["id"], 0, token)
+        staged = self.engine._stage_artifact(run["id"], token, 0, "staged.json", {"ok": True})
+        self.assertEqual(self.store.list_artifacts(run_id=run["id"]), [])
+        self.assertFalse((self.store.data_dir / run["id"] / "staged.json").exists())
+        finished = self.store.finish_step(run["id"], 0, token, 1, 1, {"artifacts": ["staged.json"]}, [staged])
+        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(len(self.store.list_artifacts(run_id=run["id"])), 1)
+        self.assertTrue((self.store.data_dir / run["id"] / "staged.json").exists())
+
     def test_resume_after_interruption_reruns_post_checkpoint_step(self):
         task = self.store.create_task("周报", ["拉取周报数据", "生成摘要", "导出周报"], 2)
         run = self.store.create_run(task["id"])

@@ -1,9 +1,10 @@
 """Four AI capabilities over registered, read-only business tools.
 
 Every external model call is represented by a pending confirmation row.  The
-row records the exact destination, model and messages the user is about to
-send; confirming it consumes it once.  Multi-step planning creates a fresh
-confirmation for each round because each round adds a new tool observation.
+row records the exact messages, destination, model, key fingerprint and config
+generation the user is about to send; confirming consumes it once and reserves
+a UTC daily budget slot in the same transaction.  Multi-step planning creates a
+fresh confirmation for each round because each round adds a new observation.
 """
 
 from __future__ import annotations
@@ -23,16 +24,19 @@ class AssistantError(ValueError):
 
 
 class Assistant:
-    def __init__(self, store, client=None):
+    def __init__(self, store):
         self.store = store
         self.vault = KeyVault(store.data_dir)
-        self._client = client
 
     # ---------- configuration ----------
 
     def config(self):
         settings = self.store.all_settings()
         raw_key = self.vault.decrypt(settings.get("ai_key", ""))
+        try:
+            limit = int(settings.get("ai_daily_limit", domain.MAX_AI_ATTEMPTS_PER_DAY))
+        except (TypeError, ValueError):
+            limit = domain.MAX_AI_ATTEMPTS_PER_DAY
         return {
             "base_url": settings.get("ai_base_url", ""),
             "model": settings.get("ai_model", ""),
@@ -40,34 +44,47 @@ class Assistant:
             "key_masked": self.vault.mask(raw_key),
             "verified_at": settings.get("ai_verified_at", ""),
             "status": settings.get("ai_key_status", "unverified" if raw_key else "unconfigured"),
+            "config_version": int(settings.get("ai_config_version", "0") or 0),
+            "key_fingerprint": settings.get("ai_key_fingerprint", "") or "",
+            "daily_limit": max(1, limit),
+            "used_today": self.store.count_ai_attempts(),
         }
+
+    @staticmethod
+    def _fingerprint(raw_key):
+        return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
     def save_config(self, base_url, model, api_key=None, clear=False):
         base_url = str(base_url or "").strip()
         model = str(model or "").strip()
         if clear:
-            self.store.delete_setting("ai_key")
-            self.store.set_setting("ai_key_status", "unconfigured")
+            self.store.save_ai_config(None, None, None, "", clear=True)
             return self.config()
         if base_url:
             OpenAIChatClient(base_url, model or "placeholder", "placeholder")
-        if base_url:
-            self.store.set_setting("ai_base_url", base_url)
-        if model:
-            self.store.set_setting("ai_model", model)
-        if api_key:
-            self.store.set_setting("ai_key", self.vault.encrypt(api_key))
-            self.store.set_setting("ai_key_status", "saved")
+        encrypted = self.vault.encrypt(api_key) if api_key else None
+        fingerprint = self._fingerprint(api_key) if api_key else None
+        self.store.save_ai_config(
+            base_url if base_url else None,
+            model if model else None,
+            encrypted,
+            fingerprint,
+            clear=False,
+        )
         return self.config()
 
-    def client(self):
-        if self._client is not None:
-            return self._client
-        settings = self.store.all_settings()
-        key = self.vault.decrypt(settings.get("ai_key", ""))
-        if not key:
-            raise AssistantError("尚未配置 API Key")
-        return OpenAIChatClient(settings.get("ai_base_url", ""), settings.get("ai_model", ""), key)
+    def client(self, config=None):
+        if config is None:
+            cfg = self.config()
+            settings = self.store.all_settings()
+            raw_key = self.vault.decrypt(settings.get("ai_key", ""))
+            if not raw_key:
+                raise AssistantError("尚未配置 API Key")
+            return OpenAIChatClient(cfg["base_url"], cfg["model"], raw_key)
+        raw_key = self.vault.decrypt(config.get("encrypted_key", ""))
+        if not raw_key:
+            raise AssistantError("确认快照中的 API Key 已不可用")
+        return OpenAIChatClient(config["base_url"], config["model"], raw_key)
 
     def test_connection(self):
         client = self.client()
@@ -111,9 +128,21 @@ class Assistant:
             destination=cfg["base_url"],
             request={"messages": messages, "model": cfg["model"]},
             trace=[] if capability == "plan" else None,
+            config_version=cfg["config_version"],
+            key_fingerprint=cfg["key_fingerprint"],
         )
         scope = self._scope(cfg, messages, capability, task, run)
-        pending = self.store.create_pending_ai(task_id, ai["id"], capability, cfg["base_url"], scope, domain.digest(scope))
+        pending = self.store.create_pending_ai(
+            task_id,
+            ai["id"],
+            capability,
+            cfg["base_url"],
+            scope,
+            domain.digest(scope),
+            config_version=cfg["config_version"],
+            key_fingerprint=cfg["key_fingerprint"],
+            model=cfg["model"],
+        )
         return {"mode": "external", "ai_run": ai, "pending": pending, "result": None}
 
     def confirm(self, pending_id):
@@ -125,15 +154,33 @@ class Assistant:
             raise AssistantError("AI 任务不存在")
         if ai["status"] != "awaiting_confirmation":
             raise AssistantError("该 AI 任务当前不可确认")
-        # Consume only after the state check; the store rechecks atomically so a
-        # second concurrent click cannot send the same scope twice.
-        pending = self.store.consume_pending_ai(pending_id)
-        messages = (pending["scope"] or {}).get("messages") or []
+        scope = pending.get("scope") or {}
         try:
-            response = self.client().chat(messages)
+            consumed = self.store.consume_pending_ai(
+                pending_id,
+                expected_config_version=scope.get("config_version"),
+                expected_key_fingerprint=scope.get("key_fingerprint"),
+                expected_destination=scope.get("destination"),
+                expected_model=scope.get("model"),
+                expected_scope_digest=pending.get("digest"),
+            )
+        except Exception as exc:  # noqa: BLE001 - persisted and shown to the user
+            self.store.update_ai_run(
+                ai["id"],
+                status="invalidated",
+                response={"error": str(exc)[:700]},
+                finished_at=domain.now_iso(),
+            )
+            raise AssistantError(str(exc)) from None
+        ai = consumed["ai"]
+        attempt = consumed["attempt"]
+        messages = scope.get("messages") or []
+        try:
+            response = self.client(consumed["config"]).chat(messages)
             parsed = self._parse_json(response["content"])
             checked = self._validate(ai["capability"], parsed, ai)
         except Exception as exc:  # noqa: BLE001 - persisted and shown to the user
+            self.store.update_ai_attempt(attempt["id"], "failed", str(exc))
             self.store.update_ai_run(
                 ai["id"],
                 status="failed",
@@ -141,6 +188,7 @@ class Assistant:
                 finished_at=domain.now_iso(),
             )
             raise AssistantError(str(exc)) from None
+        self.store.update_ai_attempt(attempt["id"], "success")
         if ai["capability"] == "plan":
             trace = list(ai.get("trace") or [])
             trace.append({"round": len(trace) + 1, **checked})
@@ -179,6 +227,9 @@ class Assistant:
         )
         return {"ai_run": updated, "result": checked}
 
+    def cancel_pending(self, pending_id):
+        return self.store.cancel_pending_ai(pending_id)
+
     def prepare_plan_round(self, ai_run_id):
         ai = self.store.get_ai_run(ai_run_id)
         if not ai or ai["capability"] != "plan":
@@ -191,8 +242,24 @@ class Assistant:
         task, run, steps, artifacts, checkpoints = self._context(ai["task_id"], ai.get("run_id"))
         messages = self._messages("plan", task, run, steps, artifacts, checkpoints, "", trace=ai.get("trace") or [])
         scope = self._scope(cfg, messages, "plan", task, run)
-        pending = self.store.create_pending_ai(task["id"], ai["id"], "plan", cfg["base_url"], scope, domain.digest(scope))
-        self.store.update_ai_run(ai["id"], status="awaiting_confirmation", request={"messages": messages, "model": cfg["model"]})
+        pending = self.store.create_pending_ai(
+            task["id"],
+            ai["id"],
+            "plan",
+            cfg["base_url"],
+            scope,
+            domain.digest(scope),
+            config_version=cfg["config_version"],
+            key_fingerprint=cfg["key_fingerprint"],
+            model=cfg["model"],
+        )
+        self.store.update_ai_run(
+            ai["id"],
+            status="awaiting_confirmation",
+            request={"messages": messages, "model": cfg["model"]},
+            config_version=cfg["config_version"],
+            key_fingerprint=cfg["key_fingerprint"],
+        )
         return {"pending": pending, "ai_run": self.store.get_ai_run(ai["id"])}
 
     def apply_generate(self, ai_run_id):
@@ -297,9 +364,12 @@ class Assistant:
             "capability": capability,
             "destination": cfg["base_url"],
             "model": cfg["model"],
+            "config_version": cfg["config_version"],
+            "key_fingerprint": cfg["key_fingerprint"],
             "task_id": task["id"],
             "run_id": run["id"] if run else None,
             "messages": messages,
+            "messages_digest": domain.digest(messages),
             "fields": ["任务名称", "步骤清单", "运行状态", "产物名称与哈希", "检查点游标"],
             "generated_at": domain.now_iso(),
         }

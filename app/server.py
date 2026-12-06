@@ -305,6 +305,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = ASSISTANT.confirm(match.group(1))
                 ai = result["ai_run"]
                 return self._redirect(f"/app/assistant?task_id={ai['task_id']}&ai={ai['id']}")
+            match = re.fullmatch(r"/app/assistant/cancel/([a-f0-9]{6,32})", path)
+            if match:
+                pending = ASSISTANT.cancel_pending(match.group(1))
+                return self._redirect(f"/app/assistant?task_id={pending['task_id']}")
             match = re.fullmatch(r"/app/assistant/continue/([a-f0-9]{6,32})", path)
             if match:
                 result = ASSISTANT.prepare_plan_round(match.group(1))

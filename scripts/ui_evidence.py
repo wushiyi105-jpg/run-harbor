@@ -173,8 +173,14 @@ def main():
             page.get_by_role("button", name="推进下一步").click()
             page.wait_for_load_state("networkidle")
             with sqlite3.connect(db) as conn:
-                conn.execute("UPDATE runs SET status='running', lease_until='2000-01-01T00:00:00+00:00' WHERE id=?", (recovered_run,))
-                conn.execute("UPDATE run_steps SET status='running' WHERE run_id=? AND idx=1", (recovered_run,))
+                conn.execute(
+                    "UPDATE runs SET status='running', lease_until='2000-01-01T00:00:00+00:00', lease_token='stale-token' WHERE id=?",
+                    (recovered_run,),
+                )
+                conn.execute(
+                    "UPDATE run_steps SET status='running', lease_token='stale-token' WHERE run_id=? AND idx=1",
+                    (recovered_run,),
+                )
             server.ENGINE.recover()
             page.goto(base + f"/app/tasks/{recovered_task}")
             assert "已中断" in page.locator("body").inner_text()
@@ -191,7 +197,7 @@ def main():
 
         manifest = {
             "product": "run-harbor",
-            "version": "0.2.0",
+            "version": "0.2.1",
             "generated_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(timespec="seconds"),
             "task_id": task_id,
             "run_id": run_id,

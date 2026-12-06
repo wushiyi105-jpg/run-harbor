@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -13,11 +14,23 @@ from app.assistant import Assistant, AssistantError
 class _ModelHandler(BaseHTTPRequestHandler):
     responses: ClassVar[list] = []
     requests: ClassVar[list] = []
+    status_code: ClassVar[int] = 200
+    redirect_to: ClassVar[str] = ""
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length).decode("utf-8")
         self.__class__.requests.append({"authorization": self.headers.get("Authorization"), "body": json.loads(body)})
+        if self.__class__.status_code != 200:
+            data = b"redirected" if self.__class__.status_code < 400 else b"model error"
+            self.send_response(self.__class__.status_code)
+            if self.__class__.redirect_to:
+                self.send_header("Location", self.__class__.redirect_to)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         response = self.__class__.responses.pop(0)
         data = json.dumps({"choices": [{"message": {"content": json.dumps(response, ensure_ascii=False)}}], "usage": {"total_tokens": 12}}).encode()
         self.send_response(200)
@@ -31,8 +44,12 @@ class _ModelHandler(BaseHTTPRequestHandler):
 
 
 class _FakeModel:
-    def __init__(self, responses):
-        self.handler = type("Handler", (_ModelHandler,), {"responses": list(responses), "requests": []})
+    def __init__(self, responses, status_code=200, redirect_to=""):
+        self.handler = type(
+            "Handler",
+            (_ModelHandler,),
+            {"responses": list(responses), "requests": [], "status_code": status_code, "redirect_to": redirect_to},
+        )
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -58,11 +75,19 @@ class AssistantTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def _configure(self, model):
-        self.store.set_setting("ai_base_url", model.base)
-        self.store.set_setting("ai_model", "test-model")
-        helper = Assistant(self.store)
-        self.store.set_setting("ai_key", helper.vault.encrypt("unit-test-secret"))
-        return Assistant(self.store)
+        assistant = Assistant(self.store)
+        assistant.save_config(model.base, "test-model", "unit-test-secret")
+        return assistant
+
+    def _judge_response(self):
+        return {
+            "decision": "medium",
+            "label": "建议复核",
+            "score": 40,
+            "reasons": ["示例数据需要标注"],
+            "evidence": [{"kind": "task", "ref": self.task["id"], "quote": "周报"}],
+            "needs_review": ["接入真实数据源"],
+        }
 
     def test_local_judgment_does_not_need_key(self):
         assistant = Assistant(self.store)
@@ -76,29 +101,104 @@ class AssistantTest(unittest.TestCase):
             Assistant(self.store).prepare("judge", self.task["id"], run_id="does-not-exist")
 
     def test_external_judgment_requires_confirmation_and_is_single_use(self):
-        model = _FakeModel([
-            {
-                "decision": "medium",
-                "label": "建议复核",
-                "score": 40,
-                "reasons": ["示例数据需要标注"],
-                "evidence": [{"kind": "task", "ref": self.task["id"], "quote": "周报"}],
-                "needs_review": ["接入真实数据源"],
-            }
-        ])
+        model = _FakeModel([self._judge_response()])
         self.addCleanup(model.close)
         assistant = self._configure(model)
         prepared = assistant.prepare("judge", self.task["id"])
         self.assertEqual(prepared["mode"], "external")
         self.assertIsNotNone(prepared["pending"])
-        self.assertEqual(prepared["pending"]["scope"]["destination"], model.base)
-        self.assertIn("messages", prepared["pending"]["scope"])
+        scope = prepared["pending"]["scope"]
+        self.assertEqual(scope["destination"], model.base)
+        self.assertIn("messages", scope)
+        self.assertGreater(scope["config_version"], 0)
+        self.assertTrue(scope["key_fingerprint"])
         result = assistant.confirm(prepared["pending"]["id"])
         self.assertEqual(result["result"]["decision"], "medium")
         self.assertEqual(model.requests[0]["authorization"], "Bearer unit-test-secret")
         self.assertIn("周报", model.requests[0]["body"]["messages"][1]["content"])
+        self.assertEqual(self.store.count_ai_attempts(), 1)
         with self.assertRaises(ValueError):
             assistant.confirm(prepared["pending"]["id"])
+
+    def test_config_change_after_preview_rejects_send(self):
+        model = _FakeModel([self._judge_response()])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        prepared = assistant.prepare("judge", self.task["id"])
+        assistant.save_config(model.base, "other-model")
+        with self.assertRaises(AssistantError):
+            assistant.confirm(prepared["pending"]["id"])
+        self.assertEqual(model.requests, [])
+        self.assertEqual(self.store.count_ai_attempts(), 0)
+        self.assertEqual(self.store.get_ai_run(prepared["ai_run"]["id"])["status"], "invalidated")
+
+    def test_key_delete_after_preview_rejects_send(self):
+        model = _FakeModel([self._judge_response()])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        prepared = assistant.prepare("judge", self.task["id"])
+        assistant.save_config("", "", clear=True)
+        with self.assertRaises(AssistantError):
+            assistant.confirm(prepared["pending"]["id"])
+        self.assertEqual(model.requests, [])
+        self.assertEqual(self.store.count_ai_attempts(), 0)
+
+    def test_message_tamper_is_rejected_before_send(self):
+        model = _FakeModel([self._judge_response()])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        prepared = assistant.prepare("judge", self.task["id"])
+        with sqlite3.connect(Path(self.tmp.name) / "app.db") as conn:
+            row = conn.execute("SELECT scope FROM pending_ai WHERE id=?", (prepared["pending"]["id"],)).fetchone()
+            scope = json.loads(row[0])
+            scope["messages"][1]["content"] = "被篡改的消息"
+            conn.execute("UPDATE pending_ai SET scope=? WHERE id=?", (json.dumps(scope, ensure_ascii=False), prepared["pending"]["id"]))
+        with self.assertRaises(AssistantError):
+            assistant.confirm(prepared["pending"]["id"])
+        self.assertEqual(model.requests, [])
+        self.assertEqual(self.store.count_ai_attempts(), 0)
+
+    def test_cancel_pending_does_not_consume_budget(self):
+        model = _FakeModel([self._judge_response()])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        prepared = assistant.prepare("judge", self.task["id"])
+        cancelled = assistant.cancel_pending(prepared["pending"]["id"])
+        self.assertEqual(cancelled["status"], "cancelled")
+        with self.assertRaises(AssistantError):
+            assistant.confirm(prepared["pending"]["id"])
+        self.assertEqual(model.requests, [])
+        self.assertEqual(self.store.count_ai_attempts(), 0)
+
+    def test_redirect_is_rejected_without_following(self):
+        model = _FakeModel([], status_code=302, redirect_to="/elsewhere")
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        prepared = assistant.prepare("judge", self.task["id"])
+        with self.assertRaises(AssistantError):
+            assistant.confirm(prepared["pending"]["id"])
+        self.assertEqual(len(model.requests), 1)
+        with sqlite3.connect(Path(self.tmp.name) / "app.db") as conn:
+            status = conn.execute("SELECT status FROM ai_attempts").fetchone()[0]
+        self.assertEqual(status, "failed")
+        self.assertEqual(self.store.count_ai_attempts(), 1)
+
+    def test_daily_budget_blocks_second_send_and_resets_by_utc_day(self):
+        model = _FakeModel([self._judge_response(), self._judge_response()])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        self.store.set_setting("ai_daily_limit", "1")
+        first = assistant.prepare("judge", self.task["id"])
+        assistant.confirm(first["pending"]["id"])
+        second = assistant.prepare("judge", self.task["id"])
+        with self.assertRaises(AssistantError):
+            assistant.confirm(second["pending"]["id"])
+        self.assertEqual(len(model.requests), 1)
+        with sqlite3.connect(Path(self.tmp.name) / "app.db") as conn:
+            conn.execute("UPDATE ai_attempts SET day_utc='2000-01-01'")
+        third = assistant.prepare("judge", self.task["id"])
+        assistant.confirm(third["pending"]["id"])
+        self.assertEqual(len(model.requests), 2)
 
     def test_external_plan_rounds_use_real_tool_observations(self):
         model = _FakeModel([
@@ -120,6 +220,24 @@ class AssistantTest(unittest.TestCase):
         self.assertEqual(third["ai_run"]["status"], "completed")
         self.assertEqual(len(third["trace"]), 3)
         self.assertIn('"observation"', model.requests[1]["body"]["messages"][1]["content"])
+
+    def test_plan_can_choose_checkpoint_after_observation(self):
+        model = _FakeModel([
+            {"action": "tool", "tool": "task_snapshot", "args": {"task_id": self.task["id"]}, "summary": "先看任务"},
+            {"action": "tool", "tool": "checkpoint_status", "args": {"run_id": self.run["id"]}, "summary": "再看检查点"},
+            {"action": "finish", "summary": "检查点已核对"},
+        ])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        prepared = assistant.prepare("plan", self.task["id"], run_id=self.run["id"])
+        first = assistant.confirm(prepared["pending"]["id"])
+        next_round = assistant.prepare_plan_round(first["ai_run"]["id"])
+        second = assistant.confirm(next_round["pending"]["id"])
+        self.assertEqual(second["trace"][1]["tool"], "checkpoint_status")
+        self.assertIn("cursors", second["trace"][1]["observation"])
+        third_round = assistant.prepare_plan_round(second["ai_run"]["id"])
+        third = assistant.confirm(third_round["pending"]["id"])
+        self.assertEqual(third["ai_run"]["status"], "completed")
 
     def test_tool_cannot_escape_task_scope(self):
         model = _FakeModel([

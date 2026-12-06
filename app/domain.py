@@ -11,7 +11,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 TITLE = "Run Harbor"
 TAGLINE = "长任务带检查点运行；中断后从最近检查点恢复，成品可下载。"
 KIND = "durable_run"
@@ -30,6 +30,7 @@ FINAL_RUN_STATUSES = ("completed", "failed", "cancelled")
 MAX_STEPS = 20
 MAX_ATTEMPTS = 3
 CHECKPOINT_LIMIT = 50
+MAX_AI_ATTEMPTS_PER_DAY = 20
 
 STATUS_LABELS = {
     "draft": "草稿",
@@ -201,7 +202,7 @@ def build_report(task_name: str, data: dict, summary: str) -> tuple[str, dict]:
             "| --- | ---: | ---: | ---: |",
         ]
         + [f"| {w['week']} | {w['reports']} | {w['blocked']} | {w['hours']} |" for w in data["weeks"]]
-        + ["", "---", "生成器：Run Harbor 0.2.0 · 示例数据，不代表真实经营结果。", ""]
+        + ["", "---", "生成器：Run Harbor 0.2.1 · 示例数据，不代表真实经营结果。", ""]
     )
     manifest = {
         "format": "run-harbor-weekly-report.v1",

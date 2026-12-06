@@ -1,4 +1,4 @@
-# AI 能力：Run Harbor 0.2.0
+# AI 能力：Run Harbor 0.2.1
 
 ## 目标任务
 
@@ -61,14 +61,23 @@
 ## 外发确认
 
 1. `prepare` 创建 `ai_runs(status=awaiting_confirmation, mode=external)` 和 `pending_ai(status=pending)`。
-2. 确认页展示：destination（Base URL）、model、字段清单、完整 `messages`、任务/运行 ID、生成时间。
-3. 用户点“确认这次外发”后，`confirm` 先检查 AI 状态，再原子消费 `pending_ai`；同一确认第二次点击返回“已使用或已作废”。
-4. 规划每轮 `prepare_plan_round` 新建一条 pending，确认页展示新增的工具观察；不能复用上一轮确认。
-5. 模型调用失败/解析失败：AI 运行标 `failed`，错误写入 `response.error`，任务数据不变；用户可重新准备。
+2. 确认页展示：destination（Base URL）、model、字段清单、Key 指纹、配置代际、消息摘要、完整 `messages`、任务/运行 ID、生成时间。
+3. 用户点“确认这次外发”后，`confirm` 在同一事务内核对 pending 摘要、消息摘要、当前 settings 的 URL/模型/Key 指纹/配置代际，消费 pending 并预留下一日预算额度；任一不一致都不发送。
+4. 发送只使用确认时捕获的 URL、模型和加密 Key 快照；确认后再改配置或删 Key 不会影响已经开始的单次请求，但新的确认必须重新预览。HTTP 3xx 重定向直接拒绝，不跟随。
+5. 规划每轮 `prepare_plan_round` 新建一条 pending，确认页展示新增的工具观察；不能复用上一轮确认。
+6. 模型调用失败/解析失败：AI 运行标 `failed`，尝试记录标 `failed`，错误写入 `response.error`，任务数据不变；用户可重新准备。
+7. 取消确认：`cancel_pending` 把 pending 标 `cancelled`，不写尝试记录、不占每日预算。
+
+## 每日预算
+
+- `ai_attempts` 按 UTC 日期记录每次实际尝试，`day_utc` 作为计数键；默认每天 20 次，可在 settings 中用 `ai_daily_limit` 调整。
+- 预算预留与 pending 消费在同一个 SQLite `BEGIN IMMEDIATE` 事务内完成；并发确认只有一个能拿到当前名额。
+- 失败请求仍计数，因为它已经产生了外发行为；取消未发送、配置代际不一致、消息篡改和重定向前置拒绝都不计数。
 
 ## Key 与隐私
 
 - Base URL、模型名、Key 存在 `settings`；Key 用 Fernet 加密，密文前缀 `enc:`，密钥文件 `<data_dir>/.secret.key`。
+- 每次配置变更原子递增 `ai_config_version`，并写入 Key 的 SHA-256 指纹；pending 记录预览时的代际和指纹。
 - 页面和 API 只返回 `key_masked`，不返回原值；导出物不包含 Key。
 - 保存配置不等于验证；`test_connection` 由用户主动点击，发送固定连接测试文本，不发送任务资料。
 - 发送范围只包含当前任务上下文和用户补充说明；不发送数据库、Key、其他任务。
@@ -84,9 +93,14 @@
 | 工具越权 | 拒绝并标失败，写清“越过当前任务范围” | 重新准备，选择当前任务 |
 | 规划达 3 轮 | `completed` + `stop_reason=max_rounds` | 查看轨迹，人工继续 |
 | 确认重复点击 | 第二次返回“已使用或已作废” | 重新准备 |
+| 确认后换 URL/模型/Key 或删 Key | 返回“模型配置在预览后已变化”，不发送、不占预算 | 重新预览并确认 |
+| 消息被篡改 | 返回“确认范围摘要不一致”，不发送 | 重新准备 |
+| 每日预算用完 | 返回 `今日模型请求预算已用完`，不发送 | 次日 UTC 或调整 `ai_daily_limit` |
+| 模型返回重定向 | 返回“重定向，已拒绝发送”，不跟随 | 使用正确的 Base URL |
 
 ## 证据边界
 
-- 本轮 CI 使用合成 HTTP 模型响应验证协议、四能力解析、确认单次消费、规划工具轨迹和越权拒绝。
+- 本轮 CI 使用合成 HTTP 模型响应验证协议、四能力解析、确认单次消费、配置代际/Key 指纹绑定、消息篡改、换/删 Key、换地址/模型、重定向、UTC 每日预算、规划工具轨迹和越权拒绝。
+- 规划证据包含任务快照后选择 `list_artifacts` 与 `checkpoint_status` 两种不同后续工具的对照，证明下一工具由上一轮 observation 驱动，而不是固定序列。
 - 未使用真实模型 Key；真实模型效果、真实供应商差异、真实计费待用户接入后验证。
 - 结果中的 `generated_by` 区分 `model` 与 `local_rules_v1`，不把本地规则说成模型输出。

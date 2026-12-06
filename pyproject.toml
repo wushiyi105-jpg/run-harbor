@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "run-harbor"
-version = "0.2.0"
+version = "0.2.1"
 description = "长任务持久运行与恢复工作台"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42"]

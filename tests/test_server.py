@@ -40,7 +40,7 @@ class ServerTest(unittest.TestCase):
     def test_empty_pages_and_health(self):
         status, body = self._get("/healthz")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["schema"], 2)
+        self.assertEqual(json.loads(body)["schema"], 3)
         for path in ("/", "/app", "/app/tasks", "/app/tasks/new", "/app/assistant", "/app/me", "/app/settings", "/app/settings/ai", "/help"):
             status, body = self._get(path)
             self.assertEqual(status, 200, path)

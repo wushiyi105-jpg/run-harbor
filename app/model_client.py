@@ -12,6 +12,11 @@ class ModelError(RuntimeError):
     pass
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ModelError(f"模型地址返回 HTTP {code} 重定向，已拒绝发送")
+
+
 class OpenAIChatClient:
     def __init__(self, base_url: str, model: str, api_key: str, timeout: int = 30):
         parsed = urlparse(base_url)
@@ -21,6 +26,7 @@ class OpenAIChatClient:
         self.model = model.strip()
         self.api_key = api_key
         self.timeout = timeout
+        self._opener = urllib.request.build_opener(_NoRedirect)
         if not self.model:
             raise ValueError("模型名称不能为空")
 
@@ -50,11 +56,13 @@ class OpenAIChatClient:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
+            with self._opener.open(request, timeout=timeout or self.timeout) as response:
                 raw = response.read(1_500_000)
         except urllib.error.HTTPError as exc:
             detail = exc.read(400).decode("utf-8", "replace")
             raise ModelError(f"模型返回 HTTP {exc.code}：{detail[:300]}") from None
+        except ModelError:
+            raise
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise ModelError(f"模型连接失败：{exc}") from None
         try:

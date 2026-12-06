@@ -244,7 +244,9 @@ def run_page(run, task, steps, checkpoints, artifacts, events, error=None, flash
 
 
 def _scope_block(scope):
-    return f'''<div class="notice"><strong>即将发送到：</strong>{esc(scope.get("destination"))}<br><strong>模型：</strong>{esc(scope.get("model"))}<br><strong>字段：</strong>{esc("、".join(scope.get("fields", [])))}<br><strong>摘要：</strong>{esc(scope.get("digest", ""))}</div><details style="margin-top:10px"><summary>展开完整发送内容</summary><pre>{esc(json.dumps(scope.get("messages", []), ensure_ascii=False, indent=2))}</pre></details>'''
+    fingerprint = str(scope.get("key_fingerprint") or "")
+    fingerprint = fingerprint[:12] + "…" if fingerprint else "未记录"
+    return f'''<div class="notice"><strong>即将发送到：</strong>{esc(scope.get("destination"))}<br><strong>模型：</strong>{esc(scope.get("model"))}<br><strong>配置代际：</strong>{esc(scope.get("config_version"))}<br><strong>Key 指纹：</strong>{esc(fingerprint)}<br><strong>字段：</strong>{esc("、".join(scope.get("fields", [])))}<br><strong>范围摘要：</strong>{esc(scope.get("digest", ""))}<br><strong>消息摘要：</strong>{esc(scope.get("messages_digest", ""))}</div><details style="margin-top:10px"><summary>展开完整发送内容</summary><pre>{esc(json.dumps(scope.get("messages", []), ensure_ascii=False, indent=2))}</pre></details>'''
 
 
 def assistant_page(tasks, selected_task, ai_runs, config, pending=None, ai=None, result=None, trace=None, error=None, flash=None, capability="judge"):
@@ -267,7 +269,7 @@ def assistant_page(tasks, selected_task, ai_runs, config, pending=None, ai=None,
     if pending:
         scope = pending.get("scope") or {}
         scope["digest"] = pending.get("digest")
-        pending_html = f'<div class="card"><div class="eyebrow">Send confirmation</div><h2>确认这次外发</h2>{_scope_block(scope)}<div class="actions"><form method="post" action="/app/assistant/confirm/{esc(pending["id"])}"><button type="submit">确认请求模型</button></form><a class="btn ghost" href="/app/assistant?task_id={esc(pending["task_id"])}">取消</a></div></div>'
+        pending_html = f'<div class="card"><div class="eyebrow">Send confirmation</div><h2>确认这次外发</h2>{_scope_block(scope)}<div class="actions"><form method="post" action="/app/assistant/confirm/{esc(pending["id"])}"><button type="submit">确认请求模型</button></form><form method="post" action="/app/assistant/cancel/{esc(pending["id"])}"><button class="ghost" type="submit">取消这次外发</button></form><a class="btn ghost" href="/app/assistant?task_id={esc(pending["task_id"])}">返回</a></div></div>'
     if ai and ai.get("status") == "awaiting_next" and ai.get("capability") == "plan":
         pending_html += f'<div class="card"><h2>下一轮规划</h2><p class="muted">模型已经看到上一轮工具结果。继续会生成一份新的发送范围，需要再次确认。</p><form method="post" action="/app/assistant/continue/{esc(ai["id"])}"><button type="submit">准备下一轮</button></form></div>'
     if ai and ai.get("capability") == "generate" and ai.get("status") == "completed":
@@ -279,7 +281,7 @@ def assistant_page(tasks, selected_task, ai_runs, config, pending=None, ai=None,
     body = f'''<div class="eyebrow">Assistant</div><h1>AI 助手</h1><p class="lede">判断、解释、生成和规划共用当前任务的真实步骤与产物。未配置模型时使用本地规则，结果会标记来源。</p>
 <div class="split"><div><div class="card"><form method="get" action="/app/assistant"><label>任务<select name="task_id">{task_options}</select></label><label>能力<select name="capability">{caps}</select></label><label>补充要求（可选）<textarea name="instruction" rows="3" placeholder="例如：重点说明阻塞项"> </textarea></label><div class="actions"><button type="submit">选择任务与能力</button></div></form></div>
 <div class="card" style="margin-top:16px"><h2>执行</h2><form method="post" action="/app/assistant/prepare"><input type="hidden" name="task_id" value="{esc(selected_task["id"]) if selected_task else ""}"><input type="hidden" name="capability" value="{esc(capability)}"><label>补充要求<textarea name="instruction" rows="3"></textarea></label><div class="actions"><button type="submit">运行能力</button></div></form><div class="small muted">配置模型后会先出现完整发送范围；确认后才发一次。规划每增加一轮工具观察，会重新确认。</div></div>
-{pending_html}{result_html}</div><div><div class="card"><h2>模型状态</h2><p>{esc("已配置；外发前确认" if config["configured"] else "未配置；当前使用本地规则")}</p><a class="btn ghost" href="/app/settings/ai">模型接入设置</a></div><div class="card" style="margin-top:16px"><h2>最近 AI 记录</h2><ul class="timeline">{history}</ul></div></div></div>'''
+{pending_html}{result_html}</div><div><div class="card"><h2>模型状态</h2><p>{esc("已配置；外发前确认" if config["configured"] else "未配置；当前使用本地规则")}</p><p class="small muted">配置代际 {esc(config.get("config_version", 0))} · 今日预算 {esc(config.get("used_today", 0))}/{esc(config.get("daily_limit", 0))}</p><a class="btn ghost" href="/app/settings/ai">模型接入设置</a></div><div class="card" style="margin-top:16px"><h2>最近 AI 记录</h2><ul class="timeline">{history}</ul></div></div></div>'''
     return layout("AI 助手", body, active="/app/assistant", error=error, flash=flash)
 
 
@@ -302,11 +304,11 @@ def ai_settings_page(config, error=None, flash=None):
     body = f'''<div class="eyebrow">BYOK</div><h1>模型接入</h1><p class="lede">只支持 OpenAI 兼容的 Chat Completions。Key 服务端加密保存，页面只显示掩码；保存不等于验证。</p>
 <div class="split"><div class="card"><form method="post" action="/app/settings/ai"><label>API Base URL<input name="base_url" value="{esc(config["base_url"])}" placeholder="https://api.example.com/v1" required></label><label>模型名<input name="model" value="{esc(config["model"])}" placeholder="your-model" required></label><label>API Key<input type="password" name="api_key" placeholder="{esc(config["key_masked"])}" autocomplete="off"></label><div class="actions"><button type="submit">保存配置</button></div></form>
 <div class="actions"><form method="post" action="/app/settings/ai/test"><button class="secondary" type="submit">测试连接</button></form><form method="post" action="/app/settings/ai/clear"><button class="ghost" type="submit">删除 Key</button></form></div></div>
-<div class="card"><h2>当前状态</h2><p>{esc("已配置" if config["configured"] else "未配置")}</p><p class="small muted">Key：{esc(config["key_masked"])}<br>状态：{esc(config["status"])}<br>最近验证：{esc(fmt_time(config["verified_at"]))}</p><div class="notice">测试连接会向填写的地址发送一条固定 JSON 文本；不会发送任务资料或产物。</div></div></div>'''
+<div class="card"><h2>当前状态</h2><p>{esc("已配置" if config["configured"] else "未配置")}</p><p class="small muted">Key：{esc(config["key_masked"])}<br>状态：{esc(config["status"])}<br>最近验证：{esc(fmt_time(config["verified_at"]))}<br>配置代际：{esc(config.get("config_version", 0))}<br>Key 指纹：{esc((config.get("key_fingerprint") or "未记录")[:12])}<br>今日模型预算：{esc(config.get("used_today", 0))}/{esc(config.get("daily_limit", 0))}</p><div class="notice">测试连接会向填写的地址发送一条固定 JSON 文本；不会发送任务资料或产物。实际外发只在确认页消费一次，且必须与确认时的地址、模型、Key 指纹和配置代际一致。</div></div></div>'''
     return layout("模型接入", body, active="/app/settings", error=error, flash=flash)
 
 
 def help_page():
-    body = '''<div class="eyebrow">Help</div><h1>怎样开始与恢复</h1><div class="split"><div class="card"><h2>开始</h2><ol><li>在“新建任务”填写任务名称和步骤。</li><li>保存后点“创建运行”，运行进入队列。</li><li>在运行详情点“推进下一步”，一步一次。</li><li>完成后在产物区下载 Markdown、JSON 或 ZIP。</li></ol><h2>中断与失败</h2><p>服务重启会把遗留的运行标为“已中断”。点“从检查点恢复”会回到最近检查点；检查点之后的步骤会重新执行。失败运行可重试，最多 3 次。</p><h2>数据说明</h2><p>本版本使用本地生成的示例周报数据，成品中保留“示例数据”标记。真实业务系统接入、多人账户、后台常驻 worker 不在本轮范围。</p></div><div class="card"><h2>AI 边界</h2><p>未配置模型时，判断、解释、生成和规划使用本地规则。配置模型后，每次外发前展示目标地址、模型、字段和完整消息；确认一次只发一次。规划只允许读取任务快照、产物清单和检查点，不允许 shell、SQL 或任意代码。</p><h2>已知限制</h2><ul class="muted"><li>单机单人，无登录与团队权限。</li><li>运行由页面/CLI 主动推进，不是常驻调度器。</li><li>示例数据，不接真实数据源。</li><li>读屏与完整 WCAG 未验证。</li></ul><p><a href="/app">返回工作台</a></p></div></div>'''
+    body = '''<div class="eyebrow">Help</div><h1>怎样开始与恢复</h1><div class="split"><div class="card"><h2>开始</h2><ol><li>在“新建任务”填写任务名称和步骤。</li><li>保存后点“创建运行”，运行进入队列。</li><li>在运行详情点“推进下一步”，一步一次。</li><li>完成后在产物区下载 Markdown、JSON 或 ZIP。</li></ol><h2>中断与失败</h2><p>服务重启会把遗留的运行标为“已中断”。点“从检查点恢复”会回到最近检查点；检查点之后的步骤会重新执行。失败运行可重试，最多 3 次。</p><h2>数据说明</h2><p>本版本使用本地生成的示例周报数据，成品中保留“示例数据”标记。真实业务系统接入、多人账户、后台常驻 worker 不在本轮范围。</p></div><div class="card"><h2>AI 边界</h2><p>未配置模型时，判断、解释、生成和规划使用本地规则。配置模型后，每次外发前展示目标地址、模型、字段、Key 指纹和完整消息；确认一次只发一次，确认后改配置或删 Key 会使旧确认失效。每日模型尝试预算按 UTC 持久化计数，取消未发送的确认不占预算。规划只允许读取任务快照、产物清单和检查点，不允许 shell、SQL 或任意代码。</p><h2>已知限制</h2><ul class="muted"><li>单机单人，无登录与团队权限。</li><li>运行由页面/CLI 主动推进，不是常驻调度器。</li><li>示例数据，不接真实数据源。</li><li>读屏与完整 WCAG 未验证。</li></ul><p><a href="/app">返回工作台</a></p></div></div>'''
     return layout("帮助", body, active="/help")
 

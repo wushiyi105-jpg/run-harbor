@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -19,6 +20,10 @@ def _now() -> str:
 
 def _plus(seconds: int) -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
+def _today_utc() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
 
 
 class Store:
@@ -45,6 +50,19 @@ class Store:
         with self._conn() as conn:
             row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
         return int(row["v"] or 0) if row else 0
+
+    @staticmethod
+    def _set(conn, key, value):
+        conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+    @staticmethod
+    def _setting(conn, key, default=None):
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    @staticmethod
+    def _lease_valid(run, now):
+        return bool(run["lease_until"]) and run["lease_until"] > now
 
     # ---------- tasks ----------
 
@@ -139,6 +157,7 @@ class Store:
         return [self._step_row(row) for row in rows]
 
     def claim_run(self, run_id, lease_seconds=60):
+        """Claim one execution generation and return the run with a fencing token."""
         now = _now()
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -147,113 +166,194 @@ class Store:
                 conn.rollback()
                 raise ValueError("运行不存在")
             status = row["status"]
-            lease = row["lease_until"]
-            if status == "running" and lease and lease > now:
+            if status == "running" and self._lease_valid(row, now):
                 conn.rollback()
                 raise ValueError("运行已被另一个执行者领取")
             if status not in ("queued", "running"):
                 conn.rollback()
                 raise ValueError(f"当前状态不能推进：{domain.status_label(status)}")
-            conn.execute(
-                "UPDATE runs SET status='running', lease_until=?, heartbeat_at=?,"
-                " started_at=COALESCE(started_at, ?), finished_at=NULL WHERE id=?",
-                (_plus(lease_seconds), now, now, run_id),
+            if status == "running":
+                # The previous lease is gone. Invalidate any in-flight step before
+                # handing the run to a new generation.
+                conn.execute(
+                    "UPDATE run_steps SET status='pending', lease_token=NULL, started_at=NULL, finished_at=NULL"
+                    " WHERE run_id=? AND status='running'",
+                    (run_id,),
+                )
+                self._event(conn, "租约已过期，旧执行代际失效", task_id=row["task_id"], run_id=run_id, level="warn")
+            token = uuid.uuid4().hex
+            generation = int(row["generation"] or 0) + 1
+            changed = conn.execute(
+                "UPDATE runs SET status='running', lease_until=?, heartbeat_at=?, lease_token=?, generation=?,"
+                " started_at=COALESCE(started_at, ?), finished_at=NULL WHERE id=? AND status=? AND generation=?",
+                (_plus(lease_seconds), now, token, generation, now, run_id, status, int(row["generation"] or 0)),
             )
+            if changed.rowcount != 1:
+                conn.rollback()
+                raise ValueError("运行代际已变化，领取失败")
             conn.execute(
                 "UPDATE tasks SET status='running', updated_at=? WHERE id=?",
                 (now, row["task_id"]),
             )
+            self._event(conn, "执行者已领取运行", task_id=row["task_id"], run_id=run_id)
             conn.commit()
-        self.add_event("执行者已领取运行", task_id=row["task_id"], run_id=run_id)
         return self.get_run(run_id)
 
-    def start_step(self, run_id, idx):
-        now = _now()
-        with self._conn() as conn:
-            step = conn.execute("SELECT * FROM run_steps WHERE run_id=? AND idx=?", (run_id, idx)).fetchone()
-            if not step:
-                raise ValueError("步骤不存在")
-            if step["status"] == "done":
-                return self._step_row(step)
-            conn.execute(
-                "UPDATE run_steps SET status='running', started_at=?, finished_at=NULL, error=NULL"
-                " WHERE run_id=? AND idx=?",
-                (now, run_id, idx),
-            )
-            self._event(conn, f"开始步骤 {idx + 1}：{step['name']}", task_id=None, run_id=run_id)
-        return next(s for s in self.get_steps(run_id) if s["idx"] == idx)
-
-    def finish_step(self, run_id, idx, cursor, checkpoint_every, output, checkpoint_state):
-        now = _now()
-        run = self.get_run(run_id)
-        if not run:
-            raise ValueError("运行不存在")
-        steps = self.get_steps(run_id)
-        total = len(steps)
+    def heartbeat(self, run_id, token, lease_seconds=60):
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            finished = cursor >= total
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            now = _now()
+            if not run or run["status"] != "running" or run["lease_token"] != token or not self._lease_valid(run, now):
+                conn.rollback()
+                raise ValueError("领取已失效，心跳被拒绝")
+            conn.execute("UPDATE runs SET lease_until=?, heartbeat_at=? WHERE id=?", (_plus(lease_seconds), now, run_id))
+            conn.commit()
+
+    def start_step(self, run_id, idx, token):
+        now = _now()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not run:
+                conn.rollback()
+                raise ValueError("运行不存在")
+            if run["status"] != "running" or run["lease_token"] != token or not self._lease_valid(run, now):
+                conn.rollback()
+                raise ValueError("领取已失效，不能启动步骤")
+            step = conn.execute("SELECT * FROM run_steps WHERE run_id=? AND idx=?", (run_id, idx)).fetchone()
+            if not step:
+                conn.rollback()
+                raise ValueError("步骤不存在")
+            if step["status"] == "done":
+                conn.commit()
+                return self._step_row(step)
+            if step["status"] in ("failed", "cancelled"):
+                conn.rollback()
+                raise ValueError("步骤不在可执行状态")
             changed = conn.execute(
-                "UPDATE runs SET cursor=?, status=?, lease_until=NULL, heartbeat_at=?, finished_at=?, last_error=NULL"
-                " WHERE id=? AND status='running'",
-                (cursor, "completed" if finished else "running", now, now if finished else None, run_id),
+                "UPDATE run_steps SET status='running', lease_token=?, started_at=?, finished_at=NULL, error=NULL"
+                " WHERE run_id=? AND idx=? AND status IN ('pending','running')"
+                " AND (lease_token IS NULL OR lease_token=?)",
+                (token, now, run_id, idx, token),
             )
             if changed.rowcount != 1:
                 conn.rollback()
-                raise ValueError("运行已被取消或不在执行中，不能写入完成步骤")
-            step_changed = conn.execute(
-                "UPDATE run_steps SET status='done', output=?, finished_at=? WHERE run_id=? AND idx=? AND status='running'",
-                (json.dumps(output, ensure_ascii=False), now, run_id, idx),
-            )
-            if step_changed.rowcount != 1:
-                existing_step = conn.execute("SELECT status FROM run_steps WHERE run_id=? AND idx=?", (run_id, idx)).fetchone()
-                if not existing_step or existing_step["status"] != "done":
-                    conn.rollback()
-                    raise ValueError("步骤不在执行中，不能写入完成状态")
-            if not finished and cursor > 0 and cursor % max(1, int(checkpoint_every)) == 0:
-                state = json.loads(json.dumps(checkpoint_state, ensure_ascii=False))
-                for entry in state.get("steps", []):
-                    if int(entry.get("idx", -1)) < cursor:
-                        entry["status"] = "done"
-                payload = json.dumps(state, ensure_ascii=False, sort_keys=True)
-                conn.execute(
-                    "INSERT OR IGNORE INTO checkpoints (id, run_id, cursor, state, sha, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
-                    (uuid.uuid4().hex[:12], run_id, cursor, payload, domain.digest(state), now),
+                raise ValueError("步骤已被另一个执行代际持有")
+            self._event(conn, f"开始步骤 {idx + 1}：{step['name']}", task_id=run["task_id"], run_id=run_id)
+            conn.commit()
+        return next(s for s in self.get_steps(run_id) if s["idx"] == idx)
+
+    def finish_step(self, run_id, idx, token, cursor, checkpoint_every, output, artifacts=None):
+        """Commit a step and publish only artifacts written under this lease.
+
+        Files are moved into place inside the same SQLite transaction.  If the
+        transaction loses a race, the files are restored or removed and no
+        artifact row is visible to the workbench.
+        """
+        artifacts = artifacts or []
+        now = _now()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not run:
+                conn.rollback()
+                raise ValueError("运行不存在")
+            if run["status"] != "running" or run["lease_token"] != token or not self._lease_valid(run, now):
+                conn.rollback()
+                raise ValueError("领取已失效，不能提交完成步骤")
+            if int(cursor) != int(idx) + 1:
+                conn.rollback()
+                raise ValueError("步骤游标不一致")
+            step = conn.execute("SELECT * FROM run_steps WHERE run_id=? AND idx=?", (run_id, idx)).fetchone()
+            if not step or step["status"] != "running" or step["lease_token"] != token:
+                conn.rollback()
+                raise ValueError("步骤不属于当前执行代际")
+            steps = conn.execute("SELECT * FROM run_steps WHERE run_id=? ORDER BY idx", (run_id,)).fetchall()
+            total = len(steps)
+            undo = self._publish_artifacts(conn, run, idx, token, artifacts)
+            try:
+                step_changed = conn.execute(
+                    "UPDATE run_steps SET status='done', output=?, finished_at=?, lease_token=NULL"
+                    " WHERE run_id=? AND idx=? AND status='running' AND lease_token=?",
+                    (json.dumps(output, ensure_ascii=False), now, run_id, idx, token),
                 )
-                self._event(conn, f"已保存检查点：步骤 {cursor}", run_id=run_id)
-            self._event(
-                conn,
-                "运行完成" if finished else f"步骤 {idx + 1} 完成",
-                task_id=run["task_id"],
-                run_id=run_id,
+                if step_changed.rowcount != 1:
+                    raise ValueError("步骤不在当前执行代际，不能写入完成状态")
+                finished = int(cursor) >= total
+                run_changed = conn.execute(
+                    "UPDATE runs SET cursor=?, status=?, lease_until=NULL, lease_token=NULL, heartbeat_at=?,"
+                    " finished_at=?, last_error=NULL WHERE id=? AND status='running' AND lease_token=?",
+                    (int(cursor), "completed" if finished else "running", now, now if finished else None, run_id, token),
+                )
+                if run_changed.rowcount != 1:
+                    raise ValueError("运行已被取消或新执行代际接管，不能写入完成状态")
+                if not finished and int(cursor) > 0 and int(cursor) % max(1, int(checkpoint_every)) == 0:
+                    self._save_checkpoint_tx(conn, run, int(cursor), token, now)
+                    self._event(conn, f"已保存检查点：步骤 {cursor}", run_id=run_id)
+                self._event(
+                    conn,
+                    "运行完成" if finished else f"步骤 {idx + 1} 完成",
+                    task_id=run["task_id"],
+                    run_id=run_id,
+                )
+                conn.execute(
+                    "UPDATE tasks SET status=?, updated_at=? WHERE id=?",
+                    ("completed" if finished else "running", now, run["task_id"]),
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                self._undo_artifacts(undo)
+                raise
+            self._cleanup_backups(undo)
+        return self.get_run(run_id)
+
+    def complete_run(self, run_id, token):
+        now = _now()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not run or run["status"] != "running" or run["lease_token"] != token or not self._lease_valid(run, now):
+                conn.rollback()
+                raise ValueError("领取已失效，不能完成运行")
+            total = conn.execute("SELECT COUNT(*) AS c FROM run_steps WHERE run_id=?", (run_id,)).fetchone()["c"]
+            changed = conn.execute(
+                "UPDATE runs SET status='completed', cursor=?, lease_until=NULL, lease_token=NULL,"
+                " heartbeat_at=?, finished_at=?, last_error=NULL WHERE id=? AND status='running' AND lease_token=?",
+                (int(total), now, now, run_id, token),
             )
-            conn.execute(
-                "UPDATE tasks SET status=?, updated_at=? WHERE id=?",
-                ("completed" if finished else "running", now, run["task_id"]),
-            )
+            if changed.rowcount != 1:
+                conn.rollback()
+                raise ValueError("运行已被取消或新执行代际接管")
+            conn.execute("UPDATE tasks SET status='completed', updated_at=? WHERE id=?", (now, run["task_id"]))
+            self._event(conn, "运行完成", task_id=run["task_id"], run_id=run_id)
             conn.commit()
         return self.get_run(run_id)
 
-    def fail_step(self, run_id, idx, message):
+    def fail_step(self, run_id, idx, token, message):
         now = _now()
-        run = self.get_run(run_id)
-        if not run:
-            raise ValueError("运行不存在")
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not run:
+                conn.rollback()
+                raise ValueError("运行不存在")
+            if run["status"] != "running" or run["lease_token"] != token or not self._lease_valid(run, now):
+                conn.rollback()
+                return self.get_run(run_id)
             changed = conn.execute(
-                "UPDATE runs SET status='failed', last_error=?, lease_until=NULL, heartbeat_at=?, finished_at=? WHERE id=? AND status='running'",
-                (str(message)[:1000], now, now, run_id),
+                "UPDATE runs SET status='failed', last_error=?, lease_until=NULL, lease_token=NULL, heartbeat_at=?, finished_at=?"
+                " WHERE id=? AND status='running' AND lease_token=?",
+                (str(message)[:1000], now, now, run_id, token),
             )
             if changed.rowcount != 1:
-                # The run was cancelled or otherwise closed while the step was
-                # executing; do not overwrite that newer terminal state.
                 conn.rollback()
                 return self.get_run(run_id)
             conn.execute(
-                "UPDATE run_steps SET status='failed', error=?, finished_at=? WHERE run_id=? AND idx=? AND status='running'",
-                (str(message)[:1000], now, run_id, idx),
+                "UPDATE run_steps SET status='failed', error=?, finished_at=?, lease_token=NULL"
+                " WHERE run_id=? AND idx=? AND status='running' AND lease_token=?",
+                (str(message)[:1000], now, run_id, idx, token),
             )
             conn.execute("UPDATE tasks SET status='failed', updated_at=? WHERE id=?", (now, run["task_id"]))
             self._event(conn, f"步骤 {idx + 1} 失败：{message}", task_id=run["task_id"], run_id=run_id, level="error")
@@ -269,37 +369,42 @@ class Store:
             ).fetchall()
             for row in rows:
                 conn.execute(
-                    "UPDATE runs SET status='interrupted', lease_until=NULL, last_error=? WHERE id=?",
+                    "UPDATE runs SET status='interrupted', lease_until=NULL, lease_token=NULL, last_error=? WHERE id=?",
                     ("执行进程在步骤完成前退出，等待从检查点恢复", row["id"]),
                 )
                 conn.execute(
-                    "UPDATE run_steps SET status='pending' WHERE run_id=? AND status='running'", (row["id"],)
+                    "UPDATE run_steps SET status='pending', lease_token=NULL, started_at=NULL"
+                    " WHERE run_id=? AND status='running'",
+                    (row["id"],),
                 )
-                conn.execute(
-                    "UPDATE tasks SET status='interrupted', updated_at=? WHERE id=?", (now, row["task_id"])
-                )
+                conn.execute("UPDATE tasks SET status='interrupted', updated_at=? WHERE id=?", (now, row["task_id"]))
                 self._event(conn, "检测到中断的运行", task_id=row["task_id"], run_id=row["id"], level="warn")
             conn.commit()
         return len(rows)
 
     def cancel_run(self, run_id):
         now = _now()
-        run = self.get_run(run_id)
-        if not run:
-            raise ValueError("运行不存在")
-        if run["status"] in ("completed", "cancelled"):
-            raise ValueError("已完成或已取消的运行不能再次取消")
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not run:
+                conn.rollback()
+                raise ValueError("运行不存在")
+            if run["status"] in ("completed", "cancelled"):
+                conn.rollback()
+                raise ValueError("已完成或已取消的运行不能再次取消")
             changed = conn.execute(
-                "UPDATE runs SET status='cancelled', lease_until=NULL, finished_at=? WHERE id=? AND status NOT IN ('completed','cancelled')",
+                "UPDATE runs SET status='cancelled', lease_until=NULL, lease_token=NULL, finished_at=?"
+                " WHERE id=? AND status NOT IN ('completed','cancelled')",
                 (now, run_id),
             )
             if changed.rowcount != 1:
                 conn.rollback()
                 raise ValueError("运行状态已改变，不能取消")
             conn.execute(
-                "UPDATE run_steps SET status='cancelled' WHERE run_id=? AND status IN ('pending','running')", (run_id,)
+                "UPDATE run_steps SET status='cancelled', lease_token=NULL"
+                " WHERE run_id=? AND status IN ('pending','running')",
+                (run_id,),
             )
             conn.execute("UPDATE tasks SET status='cancelled', updated_at=? WHERE id=?", (now, run["task_id"]))
             self._event(conn, "运行已取消；未发送的步骤不会继续", task_id=run["task_id"], run_id=run_id, level="warn")
@@ -308,28 +413,37 @@ class Store:
 
     def retry_run(self, run_id):
         now = _now()
-        run = self.get_run(run_id)
-        if not run:
-            raise ValueError("运行不存在")
-        if run["status"] not in ("failed", "interrupted"):
-            raise ValueError("只有失败或中断的运行可以重试")
-        if int(run["attempt"]) >= int(run["max_attempts"]):
-            raise ValueError("已达到最大重试次数")
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not run:
+                conn.rollback()
+                raise ValueError("运行不存在")
+            if run["status"] not in ("failed", "interrupted"):
+                conn.rollback()
+                raise ValueError("只有失败或中断的运行可以重试")
+            if int(run["attempt"]) >= int(run["max_attempts"]):
+                conn.rollback()
+                raise ValueError("已达到最大重试次数")
+            old_attempt = int(run["attempt"])
+            new_attempt = old_attempt + 1
             conn.execute(
-                "UPDATE run_steps SET status='pending', error=NULL, started_at=NULL, finished_at=NULL"
+                "UPDATE run_steps SET status='pending', error=NULL, started_at=NULL, finished_at=NULL, lease_token=NULL"
                 " WHERE run_id=? AND status IN ('failed','running')",
                 (run_id,),
             )
-            conn.execute(
-                "UPDATE runs SET status='queued', attempt=attempt+1, lease_until=NULL, last_error=NULL, finished_at=NULL WHERE id=?",
-                (run_id,),
+            changed = conn.execute(
+                "UPDATE runs SET status='queued', attempt=?, lease_until=NULL, lease_token=NULL, last_error=NULL, finished_at=NULL"
+                " WHERE id=? AND status=? AND attempt=?",
+                (new_attempt, run_id, run["status"], old_attempt),
             )
+            if changed.rowcount != 1:
+                conn.rollback()
+                raise ValueError("运行状态已改变，重试未写入")
             conn.execute("UPDATE tasks SET status='queued', updated_at=? WHERE id=?", (now, run["task_id"]))
             self._event(
                 conn,
-                f"第 {int(run['attempt']) + 1} 次尝试已排队",
+                f"第 {new_attempt} 次尝试已排队",
                 task_id=run["task_id"],
                 run_id=run_id,
             )
@@ -338,20 +452,31 @@ class Store:
 
     def resume_run(self, run_id):
         now = _now()
-        run = self.get_run(run_id)
-        if not run:
-            raise ValueError("运行不存在")
-        if run["status"] != "interrupted":
-            raise ValueError("只有中断的运行可以恢复")
-        checkpoints = self.get_checkpoints(run_id)
-        cursor = checkpoints[-1]["cursor"] if checkpoints else 0
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("UPDATE run_steps SET status='pending', error=NULL WHERE run_id=? AND idx>=?", (run_id, cursor))
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not run:
+                conn.rollback()
+                raise ValueError("运行不存在")
+            if run["status"] != "interrupted":
+                conn.rollback()
+                raise ValueError("只有中断的运行可以恢复")
+            attempt = int(run["attempt"])
+            generation = int(run["generation"] or 0)
+            cursor = self._resume_cursor(conn, run_id, attempt, generation)
             conn.execute(
-                "UPDATE runs SET status='queued', cursor=?, lease_until=NULL, last_error=NULL, finished_at=NULL WHERE id=?",
-                (cursor, run_id),
+                "UPDATE run_steps SET status='pending', error=NULL, started_at=NULL, finished_at=NULL, lease_token=NULL"
+                " WHERE run_id=? AND idx>=? AND status!='done'",
+                (run_id, cursor),
             )
+            changed = conn.execute(
+                "UPDATE runs SET status='queued', cursor=?, lease_until=NULL, lease_token=NULL, last_error=NULL, finished_at=NULL"
+                " WHERE id=? AND status='interrupted' AND attempt=? AND generation=?",
+                (cursor, run_id, attempt, generation),
+            )
+            if changed.rowcount != 1:
+                conn.rollback()
+                raise ValueError("运行代际已变化，恢复未写入")
             conn.execute("UPDATE tasks SET status='queued', updated_at=? WHERE id=?", (now, run["task_id"]))
             self._event(
                 conn,
@@ -363,6 +488,154 @@ class Store:
         return self.get_run(run_id)
 
     # ---------- checkpoints / artifacts ----------
+
+    def _save_checkpoint_tx(self, conn, run, cursor, token, now):
+        steps = conn.execute("SELECT * FROM run_steps WHERE run_id=? ORDER BY idx", (run["id"],)).fetchall()
+        artifacts = conn.execute(
+            "SELECT name, sha256, bytes FROM artifacts WHERE run_id=? ORDER BY step_index, name", (run["id"],)
+        ).fetchall()
+        state = {
+            "run_id": run["id"],
+            "task_id": run["task_id"],
+            "attempt": int(run["attempt"]),
+            "generation": int(run["generation"] or 0),
+            "cursor": int(cursor),
+            "steps": [
+                {
+                    "idx": step["idx"],
+                    "name": step["name"],
+                    "status": "done" if int(step["idx"]) < int(cursor) else step["status"],
+                }
+                for step in steps
+            ],
+            "artifacts": [
+                {"name": item["name"], "sha256": item["sha256"], "bytes": item["bytes"]} for item in artifacts
+            ],
+            "saved_at": now,
+        }
+        payload = json.dumps(state, ensure_ascii=False, sort_keys=True)
+        conn.execute(
+            "INSERT INTO checkpoints"
+            " (id, run_id, cursor, state, sha, created_at, lease_token, attempt, generation)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(run_id, cursor) DO UPDATE SET"
+            " state=excluded.state, sha=excluded.sha, created_at=excluded.created_at,"
+            " lease_token=excluded.lease_token, attempt=excluded.attempt, generation=excluded.generation",
+            (
+                uuid.uuid4().hex[:12],
+                run["id"],
+                int(cursor),
+                payload,
+                domain.digest(state),
+                now,
+                token,
+                int(run["attempt"]),
+                int(run["generation"] or 0),
+            ),
+        )
+
+    def _resume_cursor(self, conn, run_id, attempt, generation):
+        rows = conn.execute(
+            "SELECT * FROM checkpoints WHERE run_id=? AND attempt=? AND generation=? ORDER BY cursor DESC, created_at DESC",
+            (run_id, attempt, generation),
+        ).fetchall()
+        for row in rows:
+            try:
+                state = json.loads(row["state"])
+            except (TypeError, ValueError):
+                continue
+            if (
+                state.get("run_id") == run_id
+                and int(state.get("attempt", -1)) == attempt
+                and int(state.get("generation", -1)) == generation
+                and int(state.get("cursor", -1)) == int(row["cursor"])
+            ):
+                steps = conn.execute(
+                    "SELECT idx, status FROM run_steps WHERE run_id=? ORDER BY idx", (run_id,)
+                ).fetchall()
+                if int(row["cursor"]) > len(steps):
+                    continue
+                if all(step["status"] == "done" for step in steps[: int(row["cursor"])]):
+                    return int(row["cursor"])
+        steps = conn.execute("SELECT status FROM run_steps WHERE run_id=? ORDER BY idx", (run_id,)).fetchall()
+        cursor = 0
+        for step in steps:
+            if step["status"] == "done":
+                cursor += 1
+            else:
+                break
+        return cursor
+
+    def _publish_artifacts(self, conn, run, step_index, token, artifacts):
+        undo = []
+        try:
+            for item in artifacts:
+                name = str(item.get("name") or "")
+                staging = Path(str(item.get("staging_path") or ""))
+                if not name or name in (".", "..") or Path(name).name != name or "/" in name or "\\" in name:
+                    raise ValueError("产物名称无效")
+                if not staging.exists():
+                    raise ValueError(f"产物暂存文件不存在：{name}")
+                target = self.data_dir / run["id"] / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                backup = None
+                if target.exists():
+                    backup = target.with_name(target.name + ".bak-" + uuid.uuid4().hex[:8])
+                    os.replace(target, backup)
+                try:
+                    os.replace(staging, target)
+                except Exception:
+                    if backup and backup.exists():
+                        os.replace(backup, target)
+                    raise
+                undo.append((target, backup))
+                raw = target.read_bytes()
+                digest = item.get("sha256") or hashlib.sha256(raw).hexdigest()
+                conn.execute(
+                    "INSERT INTO artifacts"
+                    " (id, run_id, task_id, step_index, name, path, bytes, sha256, created_at, lease_token, generation)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(run_id, step_index, name) DO UPDATE SET"
+                    " path=excluded.path, bytes=excluded.bytes, sha256=excluded.sha256,"
+                    " lease_token=excluded.lease_token, generation=excluded.generation",
+                    (
+                        uuid.uuid4().hex[:12],
+                        run["id"],
+                        run["task_id"],
+                        int(step_index),
+                        name,
+                        str(target),
+                        len(raw),
+                        digest,
+                        _now(),
+                        token,
+                        int(run["generation"] or 0),
+                    ),
+                )
+        except Exception:
+            self._undo_artifacts(undo)
+            raise
+        return undo
+
+    @staticmethod
+    def _undo_artifacts(undo):
+        for target, backup in reversed(undo):
+            try:
+                if target.exists():
+                    target.unlink()
+                if backup and backup.exists():
+                    os.replace(backup, target)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _cleanup_backups(undo):
+        for _, backup in undo:
+            if backup and backup.exists():
+                try:
+                    backup.unlink()
+                except OSError:
+                    pass
 
     def get_checkpoints(self, run_id):
         with self._conn() as conn:
@@ -378,13 +651,26 @@ class Store:
             )
         return next(c for c in self.get_checkpoints(run_id) if c["cursor"] == cursor)
 
-    def add_artifact(self, task_id, run_id, step_index, name, path, size, sha256):
+    def add_artifact(self, task_id, run_id, step_index, name, path, size, sha256, lease_token=None, generation=0):
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
-                "INSERT OR IGNORE INTO artifacts (id, run_id, task_id, step_index, name, path, bytes, sha256, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (uuid.uuid4().hex[:12], run_id, task_id, step_index, name, str(path), int(size), sha256, _now()),
+                "INSERT OR IGNORE INTO artifacts"
+                " (id, run_id, task_id, step_index, name, path, bytes, sha256, created_at, lease_token, generation)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    uuid.uuid4().hex[:12],
+                    run_id,
+                    task_id,
+                    step_index,
+                    name,
+                    str(path),
+                    int(size),
+                    sha256,
+                    _now(),
+                    lease_token,
+                    int(generation),
+                ),
             )
             row = conn.execute(
                 "SELECT * FROM artifacts WHERE run_id=? AND step_index=? AND name=?", (run_id, step_index, name)
@@ -465,15 +751,65 @@ class Store:
         with self._conn() as conn:
             conn.execute("DELETE FROM settings WHERE key=?", (key,))
 
+    def save_ai_config(self, base_url, model, encrypted_key, key_fingerprint, clear=False):
+        """Update model settings and bump the config generation atomically."""
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = int(self._setting(conn, "ai_config_version", "0") or 0)
+            if clear:
+                conn.execute("DELETE FROM settings WHERE key='ai_key'")
+                self._set(conn, "ai_key_status", "unconfigured")
+                self._set(conn, "ai_key_fingerprint", "")
+            else:
+                if base_url is not None:
+                    self._set(conn, "ai_base_url", str(base_url))
+                if model is not None:
+                    self._set(conn, "ai_model", str(model))
+                if encrypted_key is not None:
+                    self._set(conn, "ai_key", str(encrypted_key))
+                    self._set(conn, "ai_key_status", "saved")
+                if key_fingerprint is not None:
+                    self._set(conn, "ai_key_fingerprint", str(key_fingerprint or ""))
+            self._set(conn, "ai_config_version", str(current + 1))
+            conn.commit()
+        return current + 1
+
     # ---------- AI receipts ----------
 
-    def create_pending_ai(self, task_id, ai_run_id, capability, destination, scope, digest):
+    def create_pending_ai(
+        self,
+        task_id,
+        ai_run_id,
+        capability,
+        destination,
+        scope,
+        digest,
+        config_version=0,
+        key_fingerprint="",
+        model="",
+    ):
         pending_id = uuid.uuid4().hex[:12]
+        messages_digest = domain.digest(scope.get("messages") or [])
         with self._conn() as conn:
             conn.execute(
-                "INSERT INTO pending_ai (id, task_id, ai_run_id, capability, destination, scope, digest, status, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
-                (pending_id, task_id, ai_run_id, capability, destination, json.dumps(scope, ensure_ascii=False), digest, _now()),
+                "INSERT INTO pending_ai"
+                " (id, task_id, ai_run_id, capability, destination, scope, digest, status, created_at,"
+                " config_version, key_fingerprint, model, messages_digest)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)",
+                (
+                    pending_id,
+                    task_id,
+                    ai_run_id,
+                    capability,
+                    destination,
+                    json.dumps(scope, ensure_ascii=False),
+                    digest,
+                    _now(),
+                    int(config_version),
+                    str(key_fingerprint or ""),
+                    str(model or ""),
+                    messages_digest,
+                ),
             )
         return self.get_pending_ai(pending_id)
 
@@ -490,7 +826,34 @@ class Store:
                 rows = conn.execute("SELECT * FROM pending_ai ORDER BY created_at DESC").fetchall()
         return [self._pending_row(row) for row in rows]
 
-    def consume_pending_ai(self, pending_id):
+    def cancel_pending_ai(self, pending_id):
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM pending_ai WHERE id=?", (pending_id,)).fetchone()
+            if not row:
+                conn.rollback()
+                raise ValueError("确认请求不存在")
+            if row["status"] != "pending":
+                conn.rollback()
+                raise ValueError("该确认已使用或已作废，不能取消")
+            conn.execute("UPDATE pending_ai SET status='cancelled', used_at=? WHERE id=?", (_now(), pending_id))
+            ai = conn.execute("SELECT status FROM ai_runs WHERE id=?", (row["ai_run_id"],)).fetchone()
+            if ai and ai["status"] == "awaiting_confirmation":
+                conn.execute("UPDATE ai_runs SET status='cancelled', finished_at=? WHERE id=?", (_now(), row["ai_run_id"]))
+            conn.commit()
+        return self.get_pending_ai(pending_id)
+
+    def consume_pending_ai(
+        self,
+        pending_id,
+        expected_config_version=None,
+        expected_key_fingerprint=None,
+        expected_destination=None,
+        expected_model=None,
+        expected_scope_digest=None,
+        daily_limit=None,
+    ):
+        """Atomically validate configuration, consume the receipt and reserve a budget slot."""
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM pending_ai WHERE id=?", (pending_id,)).fetchone()
@@ -500,16 +863,127 @@ class Store:
             if row["status"] != "pending":
                 conn.rollback()
                 raise ValueError("该确认已使用或已作废，不能重复发送")
+            try:
+                scope = json.loads(row["scope"])
+            except (TypeError, ValueError):
+                conn.rollback()
+                raise ValueError("确认范围已损坏，不能发送") from None
+            actual_digest = domain.digest(scope)
+            if actual_digest != row["digest"] or (row["messages_digest"] and domain.digest(scope.get("messages") or []) != row["messages_digest"]):
+                conn.rollback()
+                raise ValueError("确认范围摘要不一致，消息可能被篡改")
+            if expected_scope_digest and expected_scope_digest != actual_digest:
+                conn.rollback()
+                raise ValueError("确认范围已变化，请重新预览")
+            current_version = int(self._setting(conn, "ai_config_version", "0") or 0)
+            current_fingerprint = self._setting(conn, "ai_key_fingerprint", "") or ""
+            current_base = self._setting(conn, "ai_base_url", "") or ""
+            current_model = self._setting(conn, "ai_model", "") or ""
+            current_key = self._setting(conn, "ai_key", "") or ""
+            if not current_key:
+                conn.rollback()
+                raise ValueError("API Key 已删除，不能发送")
+            if (
+                current_version != int(row["config_version"])
+                or current_fingerprint != (row["key_fingerprint"] or "")
+                or current_base != (row["destination"] or "")
+                or current_model != (row["model"] or "")
+                or (expected_config_version is not None and int(expected_config_version) != current_version)
+                or (expected_key_fingerprint is not None and expected_key_fingerprint != current_fingerprint)
+                or (expected_destination is not None and expected_destination != current_base)
+                or (expected_model is not None and expected_model != current_model)
+            ):
+                conn.rollback()
+                raise ValueError("模型配置在预览后已变化，请重新生成发送范围")
+            if scope.get("destination") != row["destination"] or scope.get("model") != row["model"]:
+                conn.rollback()
+                raise ValueError("确认范围的目的地或模型不一致")
+            ai = conn.execute("SELECT * FROM ai_runs WHERE id=?", (row["ai_run_id"],)).fetchone()
+            if not ai or ai["status"] != "awaiting_confirmation":
+                conn.rollback()
+                raise ValueError("该 AI 任务当前不可确认")
+            if int(ai["config_version"] or 0) != current_version or (ai["key_fingerprint"] or "") != current_fingerprint:
+                conn.rollback()
+                raise ValueError("AI 任务配置代际已变化，不能发送")
+            limit = int(daily_limit if daily_limit is not None else self._setting(conn, "ai_daily_limit", str(domain.MAX_AI_ATTEMPTS_PER_DAY)))
+            day = _today_utc()
+            used = conn.execute("SELECT COUNT(*) AS c FROM ai_attempts WHERE day_utc=?", (day,)).fetchone()["c"]
+            if int(used) >= limit:
+                conn.rollback()
+                raise ValueError(f"今日模型请求预算已用完（{used}/{limit}），未发送")
+            attempt_id = uuid.uuid4().hex[:12]
+            conn.execute(
+                "INSERT INTO ai_attempts"
+                " (id, task_id, ai_run_id, pending_id, day_utc, destination, model, key_fingerprint, status, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'started', ?)",
+                (
+                    attempt_id,
+                    row["task_id"],
+                    row["ai_run_id"],
+                    pending_id,
+                    day,
+                    current_base,
+                    current_model,
+                    current_fingerprint,
+                    _now(),
+                ),
+            )
             conn.execute("UPDATE pending_ai SET status='used', used_at=? WHERE id=?", (_now(), pending_id))
+            conn.execute("UPDATE ai_runs SET status='sending' WHERE id=?", (row["ai_run_id"],))
             conn.commit()
-        return self._pending_row(row)
+        return {
+            "pending": self.get_pending_ai(pending_id),
+            "ai": self.get_ai_run(row["ai_run_id"]),
+            "attempt": self.get_ai_attempt(attempt_id),
+            "config": {
+                "base_url": current_base,
+                "model": current_model,
+                "encrypted_key": current_key,
+                "key_fingerprint": current_fingerprint,
+                "config_version": current_version,
+            },
+        }
 
-    def create_ai_run(self, task_id, run_id, capability, status, mode, destination=None, request=None, trace=None, response=None):
+    def count_ai_attempts(self, day_utc=None):
+        day = day_utc or _today_utc()
+        with self._conn() as conn:
+            row = conn.execute("SELECT COUNT(*) AS c FROM ai_attempts WHERE day_utc=?", (day,)).fetchone()
+        return int(row["c"])
+
+    def get_ai_attempt(self, attempt_id):
+        with self._conn() as conn:
+            row = conn.execute("SELECT * FROM ai_attempts WHERE id=?", (attempt_id,)).fetchone()
+        return dict(row) if row else None
+
+    def update_ai_attempt(self, attempt_id, status, error=None):
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE ai_attempts SET status=?, finished_at=?, error=? WHERE id=?",
+                (status, _now(), str(error)[:700] if error else None, attempt_id),
+            )
+        return self.get_ai_attempt(attempt_id)
+
+    def create_ai_run(
+        self,
+        task_id,
+        run_id,
+        capability,
+        status,
+        mode,
+        destination=None,
+        request=None,
+        trace=None,
+        response=None,
+        config_version=0,
+        key_fingerprint="",
+    ):
         ai_id = uuid.uuid4().hex[:12]
         with self._conn() as conn:
             conn.execute(
-                "INSERT INTO ai_runs (id, task_id, run_id, capability, status, mode, destination, request, response, trace, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO ai_runs"
+                " (id, task_id, run_id, capability, status, mode, destination, request, response, trace,"
+                " created_at, config_version, key_fingerprint)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     ai_id,
                     task_id,
@@ -522,12 +996,24 @@ class Store:
                     json.dumps(response, ensure_ascii=False) if response is not None else None,
                     json.dumps(trace, ensure_ascii=False) if trace is not None else None,
                     _now(),
+                    int(config_version),
+                    str(key_fingerprint or ""),
                 ),
             )
         return self.get_ai_run(ai_id)
 
     def update_ai_run(self, ai_id, **fields):
-        allowed = {"status", "response", "trace", "finished_at", "request", "mode", "destination"}
+        allowed = {
+            "status",
+            "response",
+            "trace",
+            "finished_at",
+            "request",
+            "mode",
+            "destination",
+            "config_version",
+            "key_fingerprint",
+        }
         values = []
         clauses = []
         for key, value in fields.items():

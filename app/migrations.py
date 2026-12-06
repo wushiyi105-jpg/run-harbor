@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
 
-LATEST = 2
+LATEST = 3
 
 SCHEMA_1 = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -121,6 +121,54 @@ SCHEMA_2_COLUMNS = (
     ("previous_run_id", "TEXT"),
 )
 
+SCHEMA_3_COLUMNS = {
+    "runs": (
+        ("lease_token", "TEXT"),
+        ("generation", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "run_steps": (("lease_token", "TEXT"),),
+    "checkpoints": (
+        ("lease_token", "TEXT"),
+        ("attempt", "INTEGER NOT NULL DEFAULT 1"),
+        ("generation", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "artifacts": (
+        ("lease_token", "TEXT"),
+        ("generation", "INTEGER NOT NULL DEFAULT 0"),
+    ),
+    "pending_ai": (
+        ("config_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("key_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+        ("model", "TEXT NOT NULL DEFAULT ''"),
+        ("messages_digest", "TEXT NOT NULL DEFAULT ''"),
+    ),
+    "ai_runs": (
+        ("config_version", "INTEGER NOT NULL DEFAULT 0"),
+        ("key_fingerprint", "TEXT NOT NULL DEFAULT ''"),
+    ),
+}
+
+SCHEMA_3_TABLES = """
+CREATE TABLE IF NOT EXISTS ai_attempts (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    ai_run_id TEXT,
+    pending_id TEXT NOT NULL,
+    day_utc TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    model TEXT NOT NULL,
+    key_fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    error TEXT,
+    UNIQUE(pending_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_attempts_day ON ai_attempts(day_utc, created_at);
+CREATE INDEX IF NOT EXISTS idx_ai_attempts_ai ON ai_attempts(ai_run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_pending_ai_status ON pending_ai(status, created_at);
+"""
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -147,4 +195,12 @@ def migrate(conn: sqlite3.Connection) -> int:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, created_at)")
         conn.execute("UPDATE runs SET heartbeat_at=started_at WHERE heartbeat_at IS NULL")
         conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?)", (_now(),))
+    if 3 not in applied:
+        for table, columns in SCHEMA_3_COLUMNS.items():
+            for column, definition in columns:
+                _ensure_column(conn, table, column, definition)
+        conn.executescript(SCHEMA_3_TABLES)
+        conn.execute("UPDATE runs SET generation=0 WHERE generation IS NULL")
+        conn.execute("UPDATE pending_ai SET model='' WHERE model IS NULL")
+        conn.execute("INSERT INTO schema_migrations (version, applied_at) VALUES (3, ?)", (_now(),))
     return LATEST
