@@ -132,6 +132,30 @@ class AssistantTest(unittest.TestCase):
         self.assertEqual(self.store.count_ai_attempts(), 0)
         self.assertEqual(self.store.get_ai_run(prepared["ai_run"]["id"])["status"], "invalidated")
 
+    def test_base_url_change_after_preview_rejects_send(self):
+        model = _FakeModel([self._judge_response()])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        prepared = assistant.prepare("judge", self.task["id"])
+        assistant.save_config(model.base.rsplit("/", 1)[0] + "/v2", "test-model")
+        with self.assertRaises(AssistantError):
+            assistant.confirm(prepared["pending"]["id"])
+        self.assertEqual(model.requests, [])
+        self.assertEqual(self.store.count_ai_attempts(), 0)
+        self.assertEqual(self.store.get_ai_run(prepared["ai_run"]["id"])["status"], "invalidated")
+
+    def test_key_replacement_after_preview_rejects_send(self):
+        model = _FakeModel([self._judge_response()])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        prepared = assistant.prepare("judge", self.task["id"])
+        assistant.save_config(model.base, "test-model", "replacement-secret")
+        with self.assertRaises(AssistantError):
+            assistant.confirm(prepared["pending"]["id"])
+        self.assertEqual(model.requests, [])
+        self.assertEqual(self.store.count_ai_attempts(), 0)
+        self.assertEqual(self.store.get_ai_run(prepared["ai_run"]["id"])["status"], "invalidated")
+
     def test_key_delete_after_preview_rejects_send(self):
         model = _FakeModel([self._judge_response()])
         self.addCleanup(model.close)
