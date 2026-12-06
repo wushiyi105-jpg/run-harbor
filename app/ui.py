@@ -61,11 +61,11 @@ def layout(title, body, active="", flash=None, error=None):
 body{{margin:0;background:var(--paper);color:var(--ink);font-family:"Noto Sans SC","Segoe UI",system-ui,sans-serif;line-height:1.65}}
 a{{color:var(--teal2)}} a:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{{outline:3px solid #0f766e;outline-offset:3px}}
 .shell{{display:grid;grid-template-columns:230px minmax(0,1fr);min-height:100vh}}
-aside{{background:var(--navy);color:#e6eef5;padding:26px 18px;display:flex;flex-direction:column;gap:22px}}
+aside{{background:var(--navy);color:#e6eef5;padding:26px 18px;display:flex;flex-direction:column;gap:22px;min-width:0}}
 .brand{{font-size:22px;font-weight:800;letter-spacing:.3px;color:#fff}} .brand small{{display:block;font-size:12px;font-weight:400;color:#a8bfd2;margin-top:4px}}
 nav{{display:flex;flex-direction:column;gap:4px}} nav a{{display:block;color:#c9d8e6;text-decoration:none;padding:10px 12px;border-radius:9px;font-weight:600}} nav a:hover,nav a.active{{background:#1f3b56;color:#fff}}
 .sidefoot{{margin-top:auto;font-size:12px;color:#a8bfd2;line-height:1.7}}
-main{{padding:34px clamp(18px,4vw,52px);max-width:1180px;width:100%}}
+main{{padding:34px clamp(18px,4vw,52px);max-width:1180px;width:100%;min-width:0}}
 h1{{font-size:clamp(26px,4vw,40px);line-height:1.2;margin:0 0 8px;letter-spacing:-.5px}} h2{{font-size:22px;margin:0 0 12px}} h3{{font-size:16px;margin:20px 0 8px}}
 .lede{{font-size:17px;color:var(--muted);max-width:760px;margin:0 0 22px}}
 .grid{{display:grid;gap:16px}} .cols-3{{grid-template-columns:repeat(3,minmax(0,1fr))}} .cols-2{{grid-template-columns:repeat(2,minmax(0,1fr))}}
