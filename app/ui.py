@@ -91,7 +91,7 @@ pre{{white-space:pre-wrap;word-break:break-word;background:#102a43;color:#e6eef5
 .notice{{background:#fffbeb;border:1px solid #f5d58a;border-radius:12px;padding:12px 14px;color:#78350f}}
 .sr{{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}}
 footer{{margin-top:28px;padding-top:16px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}}
-@media (max-width:900px){{.shell{{grid-template-columns:1fr}} aside{{padding:14px 16px;gap:10px}} .brand small{{display:none}} nav{{flex-direction:row;overflow:auto;gap:2px}} nav a{{white-space:nowrap;padding:8px 10px}} .sidefoot{{display:none}} main{{padding:22px 16px}} .cols-3,.cols-2,.split{{grid-template-columns:1fr}} table{{font-size:13px}} th,td{{padding:9px 5px}} .hide-mobile{{display:none}}}}
+@media (max-width:900px){{.shell{{grid-template-columns:1fr}} aside{{padding:14px 16px;gap:10px}} .brand small{{display:none}} nav{{flex-direction:row;flex-wrap:wrap;overflow:visible;gap:2px}} nav a{{white-space:nowrap;padding:8px 10px}} .sidefoot{{display:none}} main{{padding:22px 16px}} .cols-3,.cols-2,.split{{grid-template-columns:1fr}} table{{font-size:13px}} th,td{{padding:9px 5px}} .hide-mobile{{display:none}}}}
 @media (max-width:420px){{h1{{font-size:26px}} .card{{padding:16px}} .btn,button{{min-height:44px}}}}
 </style></head><body><div class="shell"><aside><div class="brand">Run Harbor<small>长任务持久运行与恢复</small></div><nav aria-label="主导航">{nav}</nav><div class="sidefoot">v{domain.VERSION}<br>作者：罗之之<br>15071889700</div></aside><main>{flash_html}{error_html}{body}<footer>Run Harbor · 示例数据会明确标注 · <a href="/help">数据与恢复说明</a></footer></main></div></body></html>'''
 
