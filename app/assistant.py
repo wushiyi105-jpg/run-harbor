@@ -165,12 +165,7 @@ class Assistant:
                 expected_scope_digest=pending.get("digest"),
             )
         except Exception as exc:  # noqa: BLE001 - persisted and shown to the user
-            self.store.update_ai_run(
-                ai["id"],
-                status="invalidated",
-                response={"error": str(exc)[:700]},
-                finished_at=domain.now_iso(),
-            )
+            self.store.invalidate_pending_ai(pending_id, str(exc))
             raise AssistantError(str(exc)) from None
         ai = consumed["ai"]
         attempt = consumed["attempt"]
@@ -183,6 +178,8 @@ class Assistant:
             self.store.update_ai_attempt(attempt["id"], "failed", str(exc))
             self.store.update_ai_run(
                 ai["id"],
+                expected_status="sending",
+                expected_attempt_id=attempt["id"],
                 status="failed",
                 response={"error": str(exc)[:700]},
                 finished_at=domain.now_iso(),
@@ -195,7 +192,13 @@ class Assistant:
             if checked["action"] == "finish":
                 trace[-1]["stop_reason"] = "model_finished"
                 updated = self.store.update_ai_run(
-                    ai["id"], status="completed", trace=trace, response={"stop_reason": "model_finished"}, finished_at=domain.now_iso()
+                    ai["id"],
+                    expected_status="sending",
+                    expected_attempt_id=attempt["id"],
+                    status="completed",
+                    trace=trace,
+                    response={"stop_reason": "model_finished"},
+                    finished_at=domain.now_iso(),
                 )
             else:
                 try:
@@ -203,6 +206,8 @@ class Assistant:
                 except Exception as exc:  # noqa: BLE001 - a rejected tool call is persisted
                     self.store.update_ai_run(
                         ai["id"],
+                        expected_status="sending",
+                        expected_attempt_id=attempt["id"],
                         status="failed",
                         response={"error": str(exc)[:700]},
                         trace=trace,
@@ -213,13 +218,28 @@ class Assistant:
                 if len(trace) >= 3:
                     trace[-1]["stop_reason"] = "max_rounds"
                     updated = self.store.update_ai_run(
-                        ai["id"], status="completed", trace=trace, response={"stop_reason": "max_rounds"}, finished_at=domain.now_iso()
+                        ai["id"],
+                        expected_status="sending",
+                        expected_attempt_id=attempt["id"],
+                        status="completed",
+                        trace=trace,
+                        response={"stop_reason": "max_rounds"},
+                        finished_at=domain.now_iso(),
                     )
                 else:
-                    updated = self.store.update_ai_run(ai["id"], status="awaiting_next", trace=trace, response={"next": "confirm_next"})
+                    updated = self.store.update_ai_run(
+                        ai["id"],
+                        expected_status="sending",
+                        expected_attempt_id=attempt["id"],
+                        status="awaiting_next",
+                        trace=trace,
+                        response={"next": "confirm_next"},
+                    )
             return {"ai_run": updated, "trace": updated.get("trace") or []}
         updated = self.store.update_ai_run(
             ai["id"],
+            expected_status="sending",
+            expected_attempt_id=attempt["id"],
             status="completed",
             response=checked,
             trace=checked.get("sources") if ai["capability"] == "explain" else None,
@@ -255,6 +275,7 @@ class Assistant:
         )
         self.store.update_ai_run(
             ai["id"],
+            expected_status="awaiting_next",
             status="awaiting_confirmation",
             request={"messages": messages, "model": cfg["model"]},
             config_version=cfg["config_version"],

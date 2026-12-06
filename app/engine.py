@@ -28,6 +28,9 @@ class Engine:
         run = self.store.get_run(run_id)
         if not run:
             raise ValueError("运行不存在")
+        # Sweep orphan objects and stale staging dirs before taking a new
+        # generation; a live lease is preserved by the store.
+        self.store.cleanup_run_storage(run_id)
         run = self.store.claim_run(run_id, lease_seconds=60)
         token = run["lease_token"]
         steps = self.store.get_steps(run_id)

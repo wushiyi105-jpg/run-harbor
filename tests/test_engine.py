@@ -61,8 +61,11 @@ class EngineTest(unittest.TestCase):
         self.assertFalse((self.store.data_dir / run["id"] / "staged.json").exists())
         finished = self.store.finish_step(run["id"], 0, token, 1, 1, {"artifacts": ["staged.json"]}, [staged])
         self.assertEqual(finished["status"], "completed")
-        self.assertEqual(len(self.store.list_artifacts(run_id=run["id"])), 1)
-        self.assertTrue((self.store.data_dir / run["id"] / "staged.json").exists())
+        artifacts = self.store.list_artifacts(run_id=run["id"])
+        self.assertEqual(len(artifacts), 1)
+        self.assertTrue(Path(artifacts[0]["path"]).exists())
+        self.assertIn("objects", Path(artifacts[0]["path"]).parts)
+        self.assertFalse((self.store.data_dir / run["id"] / "staged.json").exists())
 
     def test_resume_after_interruption_reruns_post_checkpoint_step(self):
         task = self.store.create_task("周报", ["拉取周报数据", "生成摘要", "导出周报"], 2)

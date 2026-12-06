@@ -46,6 +46,67 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(len(self.store.list_artifacts(run_id=run["id"])), 4)
         self.assertEqual(self.store.get_task(task["id"])["status"], "completed")
 
+    def test_losing_confirmation_cannot_invalidate_running_or_completed_ai(self):
+        task = self.store.create_task("t", ["a"], 1)
+        run = self.store.create_run(task["id"])
+        self.store.set_setting("ai_base_url", "http://model.invalid/v1")
+        self.store.set_setting("ai_model", "demo")
+        self.store.set_setting("ai_key", "enc:demo")
+        self.store.set_setting("ai_key_fingerprint", "fingerprint")
+        self.store.set_setting("ai_config_version", "1")
+        ai = self.store.create_ai_run(
+            task["id"],
+            run["id"],
+            "judge",
+            "awaiting_confirmation",
+            "external",
+            destination="http://model.invalid/v1",
+            config_version=1,
+            key_fingerprint="fingerprint",
+        )
+        scope = {
+            "destination": "http://model.invalid/v1",
+            "model": "demo",
+            "config_version": 1,
+            "key_fingerprint": "fingerprint",
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+        pending = self.store.create_pending_ai(
+            task["id"],
+            ai["id"],
+            "judge",
+            scope["destination"],
+            scope,
+            domain.digest(scope),
+            config_version=1,
+            key_fingerprint="fingerprint",
+            model="demo",
+        )
+        consumed = self.store.consume_pending_ai(pending["id"])
+        self.assertEqual(consumed["ai"]["status"], "sending")
+        losing = self.store.invalidate_pending_ai(pending["id"], "loser")
+        self.assertEqual(losing["status"], "sending")
+        self.assertIsNone(losing["response"])
+
+        completed = self.store.update_ai_run(
+            ai["id"], expected_status="sending", status="completed", response={"ok": True}
+        )
+        self.assertEqual(completed["status"], "completed")
+        late_failure = self.store.update_ai_run(
+            ai["id"], expected_status="sending", status="failed", response={"error": "late"}
+        )
+        self.assertEqual(late_failure["status"], "completed")
+        self.assertEqual(late_failure["response"], {"ok": True})
+        self.store.invalidate_pending_ai(pending["id"], "late loser")
+        self.assertEqual(self.store.get_ai_run(ai["id"])["status"], "completed")
+        self.assertEqual(self.store.get_pending_ai(pending["id"])["status"], "used")
+
+        attempt = consumed["attempt"]
+        self.store.update_ai_attempt(attempt["id"], "success")
+        self.store.update_ai_attempt(attempt["id"], "failed", "late")
+        self.assertEqual(self.store.get_ai_attempt(attempt["id"])["status"], "success")
+        self.assertEqual(self.store.count_ai_attempts(), 1)
+
     def test_claim_is_exclusive(self):
         task = self.store.create_task("t", ["a"], 1)
         run = self.store.create_run(task["id"])

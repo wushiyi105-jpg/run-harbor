@@ -16,11 +16,17 @@ class _ModelHandler(BaseHTTPRequestHandler):
     requests: ClassVar[list] = []
     status_code: ClassVar[int] = 200
     redirect_to: ClassVar[str] = ""
+    entered: ClassVar = None
+    release: ClassVar = None
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length).decode("utf-8")
         self.__class__.requests.append({"authorization": self.headers.get("Authorization"), "body": json.loads(body)})
+        if self.__class__.entered is not None:
+            self.__class__.entered.set()
+        if self.__class__.release is not None:
+            self.__class__.release.wait(timeout=5)
         if self.__class__.status_code != 200:
             data = b"redirected" if self.__class__.status_code < 400 else b"model error"
             self.send_response(self.__class__.status_code)
@@ -44,11 +50,18 @@ class _ModelHandler(BaseHTTPRequestHandler):
 
 
 class _FakeModel:
-    def __init__(self, responses, status_code=200, redirect_to=""):
+    def __init__(self, responses, status_code=200, redirect_to="", entered=None, release=None):
         self.handler = type(
             "Handler",
             (_ModelHandler,),
-            {"responses": list(responses), "requests": [], "status_code": status_code, "redirect_to": redirect_to},
+            {
+                "responses": list(responses),
+                "requests": [],
+                "status_code": status_code,
+                "redirect_to": redirect_to,
+                "entered": entered,
+                "release": release,
+            },
         )
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.handler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -119,6 +132,40 @@ class AssistantTest(unittest.TestCase):
         self.assertEqual(self.store.count_ai_attempts(), 1)
         with self.assertRaises(ValueError):
             assistant.confirm(prepared["pending"]["id"])
+
+    def test_concurrent_confirmation_sends_once_and_preserves_result(self):
+        entered = threading.Event()
+        release = threading.Event()
+        model = _FakeModel([self._judge_response()], entered=entered, release=release)
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        prepared = assistant.prepare("judge", self.task["id"])
+        outcomes = []
+        errors = []
+
+        def run():
+            try:
+                outcomes.append(assistant.confirm(prepared["pending"]["id"]))
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        first = threading.Thread(target=run)
+        second = threading.Thread(target=run)
+        first.start()
+        second.start()
+        self.assertTrue(entered.wait(5))
+        release.set()
+        first.join(5)
+        second.join(5)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertEqual(len(model.requests), 1)
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(len(errors), 1)
+        ai = self.store.get_ai_run(prepared["ai_run"]["id"])
+        self.assertEqual(ai["status"], "completed")
+        self.assertEqual(ai["response"]["decision"], "medium")
+        self.assertEqual(self.store.get_pending_ai(prepared["pending"]["id"])["status"], "used")
+        self.assertEqual(self.store.count_ai_attempts(), 1)
 
     def test_config_change_after_preview_rejects_send(self):
         model = _FakeModel([self._judge_response()])
