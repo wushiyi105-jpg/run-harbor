@@ -41,12 +41,13 @@ class StoreTest(unittest.TestCase):
         run = self.store.create_run(task["id"])
         engine = Engine(self.store)
         finished = engine.advance_to_end(run["id"])
-        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(finished["status"], "awaiting_model")
         self.assertEqual(finished["cursor"], 3)
         self.assertEqual(len(self.store.get_steps(run["id"])), 3)
         self.assertEqual(len(self.store.get_checkpoints(run["id"])), 2)
         self.assertEqual(len(self.store.list_artifacts(run_id=run["id"])), 4)
-        self.assertEqual(self.store.get_task(task["id"])["status"], "completed")
+        self.assertEqual(self.store.get_task(task["id"])["status"], "awaiting_model")
+        self.assertFalse(self.store.has_model_publication(run["id"]))
 
     def test_losing_confirmation_cannot_invalidate_running_or_completed_ai(self):
         task = self.store.create_task("t", ["a"], 1)

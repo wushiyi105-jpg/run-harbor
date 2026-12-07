@@ -31,10 +31,28 @@ class DomainTest(unittest.TestCase):
         self.assertEqual(data["totals"]["reports"], 141)
         summary = domain.local_summary("t", data)
         self.assertIn("示例数据", summary["markdown"])
-        report, manifest = domain.build_report("t", data, summary["markdown"])
-        self.assertIn("周报总数", report)
+        report, manifest = domain.build_report("t", data, summary["markdown"], draft=True)
+        self.assertIn("草稿状态", report)
         self.assertTrue(manifest["sample"])
+        self.assertTrue(manifest["draft"])
+        self.assertFalse(manifest["formal"])
+        self.assertIsNone(manifest["publication_gate"])
         self.assertEqual(manifest["format"], "run-harbor-weekly-report.v1")
+
+    def test_core_digest_ignores_status_but_binds_run_and_data(self):
+        task = {"id": "t1", "name": "周报", "steps": ["拉取数据", "生成摘要", "导出周报"], "checkpoint_every": 1}
+        run = {"id": "r1", "attempt": 1, "status": "running"}
+        first = domain.core_digest(task, run, "data-a", "draft-a")
+        task_done = dict(task)
+        task_done["status"] = "completed"
+        run_done = dict(run)
+        run_done["status"] = "completed"
+        self.assertEqual(domain.core_digest(task_done, run_done, "data-a", "draft-a"), first)
+        self.assertNotEqual(domain.core_digest(task, run, "data-b", "draft-a"), first)
+        self.assertNotEqual(domain.core_digest(task, run, "data-a", "draft-b"), first)
+        retried = dict(run)
+        retried["attempt"] = 2
+        self.assertNotEqual(domain.core_digest(task, retried, "data-a", "draft-a"), first)
 
     def test_local_judgment_and_explanation_keep_sources(self):
         task = {"id": "t1", "name": "周报", "status": "running"}

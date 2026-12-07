@@ -9,6 +9,7 @@ from typing import ClassVar
 
 from app.adapters.sqlite_store import Store
 from app.assistant import Assistant, AssistantError
+from app.engine import Engine
 
 
 class _ModelHandler(BaseHTTPRequestHandler):
@@ -92,6 +93,14 @@ class AssistantTest(unittest.TestCase):
         assistant.save_config(model.base, "test-model", "unit-test-secret")
         return assistant
 
+    def _awaiting_run(self):
+        finished = Engine(self.store).advance_to_end(self.run["id"])
+        self.assertEqual(finished["status"], "awaiting_model")
+        names = {item["name"] for item in self.store.list_artifacts(run_id=self.run["id"])}
+        self.assertIn("weekly-data.json", names)
+        self.assertIn("weekly-summary.draft.md", names)
+        return finished
+
     def _judge_response(self):
         return {
             "decision": "medium",
@@ -105,8 +114,11 @@ class AssistantTest(unittest.TestCase):
     def test_local_judgment_does_not_need_key(self):
         assistant = Assistant(self.store)
         prepared = assistant.prepare("judge", self.task["id"])
-        self.assertEqual(prepared["mode"], "local")
-        self.assertEqual(prepared["ai_run"]["mode"], "local")
+        self.assertEqual(prepared["mode"], "local_draft")
+        self.assertEqual(prepared["ai_run"]["mode"], "local-draft")
+        self.assertTrue(prepared["result"]["draft"])
+        self.assertFalse(prepared["result"]["formal"])
+        self.assertIn("模型任务不可用", prepared["result"]["notice"])
         self.assertEqual(prepared["result"]["evidence"][0]["ref"], self.task["id"])
 
     def test_invalid_run_id_is_not_silently_replaced(self):
@@ -397,17 +409,83 @@ class AssistantTest(unittest.TestCase):
             assistant.confirm(prepared["pending"]["id"])
         self.assertEqual(self.store.get_ai_run(prepared["ai_run"]["id"])["status"], "failed")
 
-    def test_generate_can_be_saved_as_artifact(self):
-        model = _FakeModel([{"markdown": "本周完成 141 份周报。", "notes": ["使用现有数字"]}])
+    def test_model_generate_and_judge_publish_formal_report(self):
+        self._awaiting_run()
+        model = _FakeModel(
+            [
+                {"markdown": "# 周报摘要\n\n本周完成 141 份，阻塞 6 项。", "notes": ["使用输入数字"]},
+                self._judge_response(),
+            ]
+        )
         self.addCleanup(model.close)
         assistant = self._configure(model)
-        prepared = assistant.prepare("generate", self.task["id"])
-        assistant.confirm(prepared["pending"]["id"])
-        artifact = assistant.apply_generate(prepared["ai_run"]["id"])
-        self.assertEqual(artifact["name"], "ai-summary.md")
-        self.assertTrue(Path(artifact["path"]).exists())
-        self.assertIn("objects", Path(artifact["path"]).parts)
-        self.assertIn("AI 生成摘要", Path(artifact["path"]).read_text(encoding="utf-8"))
+        generated = assistant.prepare("generate", self.task["id"], run_id=self.run["id"])
+        assistant.confirm(generated["pending"]["id"])
+        judged = assistant.prepare("judge", self.task["id"], run_id=self.run["id"])
+        assistant.confirm(judged["pending"]["id"])
+        artifact = assistant.apply_generate(generated["ai_run"]["id"])
+        self.assertEqual(artifact["name"], "weekly-report.json")
+        manifest = json.loads(Path(artifact["path"]).read_text(encoding="utf-8"))
+        self.assertTrue(manifest["formal"])
+        self.assertFalse(manifest["draft"])
+        gate = manifest["publication_gate"]
+        self.assertEqual(gate["generate_ai_run_id"], generated["ai_run"]["id"])
+        self.assertEqual(gate["judge_ai_run_id"], judged["ai_run"]["id"])
+        self.assertEqual(gate["verdict"], "medium")
+        names = {item["name"] for item in self.store.list_artifacts(run_id=self.run["id"])}
+        self.assertTrue({"weekly-summary.md", "weekly-report.md", "weekly-report.json"}.issubset(names))
+        self.assertEqual(self.store.get_run(self.run["id"])["status"], "completed")
+        self.assertEqual(self.store.get_task(self.task["id"])["status"], "completed")
+
+    def test_apply_requires_same_summary_judgment(self):
+        self._awaiting_run()
+        model = _FakeModel([{"markdown": "# 摘要\n\n本周 141 份。", "notes": []}])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        generated = assistant.prepare("generate", self.task["id"], run_id=self.run["id"])
+        assistant.confirm(generated["pending"]["id"])
+        with self.assertRaises(AssistantError):
+            assistant.apply_generate(generated["ai_run"]["id"])
+        names = {item["name"] for item in self.store.list_artifacts(run_id=self.run["id"])}
+        self.assertNotIn("weekly-report.json", names)
+        self.assertEqual(self.store.get_run(self.run["id"])["status"], "awaiting_model")
+
+    def test_high_judgment_blocks_publication(self):
+        self._awaiting_run()
+        high = dict(self._judge_response())
+        high["decision"] = "high"
+        model = _FakeModel([{"markdown": "# 摘要\n\n本周 141 份。", "notes": []}, high])
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        generated = assistant.prepare("generate", self.task["id"], run_id=self.run["id"])
+        assistant.confirm(generated["pending"]["id"])
+        judged = assistant.prepare("judge", self.task["id"], run_id=self.run["id"])
+        assistant.confirm(judged["pending"]["id"])
+        with self.assertRaises(AssistantError):
+            assistant.apply_generate(generated["ai_run"]["id"])
+        self.assertFalse(any(item["name"] == "weekly-report.json" for item in self.store.list_artifacts(run_id=self.run["id"])))
+
+    def test_model_failure_keeps_drafts_and_no_formal_result(self):
+        self._awaiting_run()
+        model = _FakeModel([])
+        model.handler.status_code = 500
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        generated = assistant.prepare("generate", self.task["id"], run_id=self.run["id"])
+        with self.assertRaises(AssistantError):
+            assistant.confirm(generated["pending"]["id"])
+        names = {item["name"] for item in self.store.list_artifacts(run_id=self.run["id"])}
+        self.assertTrue({"weekly-summary.draft.md", "weekly-report.draft.md", "weekly-report.draft.json"}.issubset(names))
+        self.assertNotIn("weekly-report.json", names)
+        self.assertEqual(self.store.get_ai_run(generated["ai_run"]["id"])["status"], "failed")
+        self.assertEqual(self.store.get_run(self.run["id"])["status"], "awaiting_model")
+
+    def test_local_generate_result_is_explicit_draft(self):
+        prepared = Assistant(self.store).prepare("generate", self.task["id"], run_id=self.run["id"])
+        self.assertEqual(prepared["mode"], "local_draft")
+        self.assertTrue(prepared["result"]["draft"])
+        self.assertFalse(prepared["result"]["formal"])
+        self.assertEqual(prepared["result"]["generated_by"], "local_rules_v1")
 
     def test_config_masks_key(self):
         model = _FakeModel([])

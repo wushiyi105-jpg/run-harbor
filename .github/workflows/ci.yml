@@ -36,12 +36,31 @@ jobs:
       - name: Demo flow
         run: |
           uv run python -m app.cli --db /tmp/run-harbor.db --data /tmp/run-harbor-artifacts demo > /tmp/demo.json
-          uv run python -c "import json; d=json.load(open('/tmp/demo.json')); assert d['run']['status']=='completed'; assert len(d['artifacts'])==4"
+          uv run python -c "import json; d=json.load(open('/tmp/demo.json')); assert d['run']['status']=='awaiting_model'; assert len(d['artifacts'])==4; assert any(a['name']=='weekly-report.draft.json' for a in d['artifacts'])"
       - name: Upload JUnit
         uses: actions/upload-artifact@v4
         with:
           name: junit-${{ matrix.python-version }}
           path: artifacts/junit
+          if-no-files-found: error
+
+  model-core-evidence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v6
+      - name: Sync locked dependencies
+        run: uv sync --locked --extra dev
+      - name: Synthetic model gate evidence
+        run: uv run python scripts/model_core_evidence.py --out artifacts/model-core-evidence --commit ${{ github.sha }}
+      - name: Upload model evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-core-evidence
+          path: artifacts/model-core-evidence
           if-no-files-found: error
 
   wheel:
@@ -64,7 +83,7 @@ jobs:
           /tmp/wheel-venv/bin/python -c "import app, pathlib; print(app.__file__); assert 'site-packages' in app.__file__; from app import domain; print(domain.VERSION)"
           /tmp/wheel-venv/bin/run-harbor --help
           /tmp/wheel-venv/bin/run-harbor --db /tmp/wheel.db --data /tmp/wheel-artifacts demo > /tmp/wheel-demo.json
-          /tmp/wheel-venv/bin/python -c "import json; d=json.load(open('/tmp/wheel-demo.json')); assert d['run']['status']=='completed'"
+          /tmp/wheel-venv/bin/python -c "import json; d=json.load(open('/tmp/wheel-demo.json')); assert d['run']['status']=='awaiting_model'; assert any(a['name']=='weekly-report.draft.json' for a in d['artifacts'])"
       - name: Upload wheel
         uses: actions/upload-artifact@v4
         with:

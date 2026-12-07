@@ -40,6 +40,7 @@ class Assistant:
             "base_url": settings.get("ai_base_url", ""),
             "model": settings.get("ai_model", ""),
             "configured": bool(raw_key and settings.get("ai_base_url") and settings.get("ai_model")),
+            "model_ready": bool(raw_key and settings.get("ai_base_url") and settings.get("ai_model")),
             "key_masked": self.vault.mask(raw_key),
             "verified_at": settings.get("ai_verified_at", ""),
             "status": settings.get("ai_key_status", "unverified" if raw_key else "unconfigured"),
@@ -107,16 +108,25 @@ class Assistant:
         local = self._local_result(capability, task, run, steps, artifacts, checkpoints)
         cfg = self.config()
         if not cfg["configured"]:
+            local = dict(local)
+            local.update(
+                {
+                    "draft": True,
+                    "formal": False,
+                    "generated_by": "local_rules_v1",
+                    "notice": "模型任务不可用，等待配置；本次只是明确标注的本地规则草稿，不能发布正式周报",
+                }
+            )
             ai = self.store.create_ai_run(
                 task_id,
                 run["id"] if run else None,
                 capability,
                 "completed",
-                "local",
+                "local-draft",
                 response=local,
                 trace=local.get("trace") if capability == "plan" else None,
             )
-            return {"mode": "local", "ai_run": ai, "result": local, "pending": None}
+            return {"mode": "local_draft", "ai_run": ai, "result": local, "pending": None}
         messages = self._messages(capability, task, run, steps, artifacts, checkpoints, instruction)
         ai = self.store.create_ai_run(
             task_id,
@@ -172,7 +182,7 @@ class Assistant:
         try:
             response = self.client(consumed["config"]).chat(messages)
             parsed = self._parse_json(response["content"])
-            checked = self._validate(ai["capability"], parsed, ai)
+            checked = self._validate(ai["capability"], parsed, ai, expected=self._expected_binding(ai, messages))
         except Exception as exc:  # noqa: BLE001 - persisted and shown to the user
             self.store.update_ai_attempt(attempt["id"], "failed", str(exc))
             self.store.update_ai_run(
@@ -276,38 +286,90 @@ class Assistant:
         return {"pending": pending, "ai_run": self.store.get_ai_run(ai["id"])}
 
     def apply_generate(self, ai_run_id):
+        """Publish the formal weekly report only after model generation + judgment."""
         ai = self.store.get_ai_run(ai_run_id)
         if not ai or ai["capability"] != "generate" or ai["status"] != "completed":
-            raise AssistantError("没有可保存的生成结果")
-        draft = (ai.get("response") or {}).get("markdown", "")
+            raise AssistantError("没有可发布的模型生成结果")
+        draft = str((ai.get("response") or {}).get("markdown", "")).strip()
+        if not draft or (ai.get("response") or {}).get("generated_by") != "model":
+            raise AssistantError("正式报告只接受模型生成的摘要；本地规则草稿不能发布")
         task = self.store.get_task(ai["task_id"])
         if not task:
             raise AssistantError("任务不存在")
-        if ai.get("run_id"):
-            run = self.store.get_run(ai["run_id"])
-            if not run or run["task_id"] != task["id"]:
-                raise AssistantError("生成结果绑定的运行不存在或不属于该任务")
-            run_id = run["id"]
-        else:
-            runs = self.store.list_runs(task["id"], limit=1)
-            if not runs:
-                raise AssistantError("请先创建一次运行，生成摘要会作为该运行的产物保存")
-            run_id = runs[0]["id"]
-        data = None
-        data_artifact = next((a for a in self.store.list_artifacts(task_id=task["id"]) if a["name"] == "weekly-data.json"), None)
-        if data_artifact:
-            data = json.loads(Path(data_artifact["path"]).read_text(encoding="utf-8"))
-        text = domain.apply_generated_summary(task["name"], draft, data)
-        artifact = self.store.publish_generated_artifact(
-            task["id"],
-            run_id,
-            900,
-            "ai-summary.md",
-            text,
-            generation=int((run or {}).get("generation") or 0),
+        if not ai.get("run_id"):
+            raise AssistantError("模型生成未绑定当前运行；请选择运行后重新生成摘要")
+        run = self.store.get_run(ai["run_id"])
+        if not run or run["task_id"] != task["id"]:
+            raise AssistantError("生成结果绑定的运行不存在或不属于该任务")
+        data_artifact = next((a for a in self.store.list_artifacts(run_id=run["id"]) if a["name"] == "weekly-data.json"), None)
+        if not data_artifact:
+            raise AssistantError("正式报告需要当前运行先完成数据步骤")
+        draft_artifact = next(
+            (a for a in self.store.list_artifacts(run_id=run["id"]) if a["name"] == "weekly-summary.draft.md"),
+            None,
         )
-        self.store.cleanup_run_storage(run_id)
-        return artifact
+        if not draft_artifact:
+            raise AssistantError("正式报告需要当前运行先完成摘要草稿步骤")
+        summary_digest = domain.digest(draft)
+        core = domain.core_digest(
+            task,
+            run,
+            data_artifact["sha256"],
+            draft_artifact["sha256"],
+            summary_digest,
+        )
+        judgments = [
+            item
+            for item in self.store.list_ai_runs(task["id"], limit=60)
+            if item["capability"] == "judge"
+            and item["status"] == "completed"
+            and item.get("run_id") == run["id"]
+            and (item.get("response") or {}).get("generate_ai_run_id") == ai["id"]
+        ]
+        if not judgments:
+            raise AssistantError("正式报告需要当前摘要的模型判断；请先运行「判断」能力")
+        latest = judgments[0]
+        verdict = latest.get("response") or {}
+        if verdict.get("summary_digest") != summary_digest or verdict.get("core_digest") != core:
+            raise AssistantError("模型判断绑定的是旧摘要或旧运行状态，请重新判断")
+        if verdict.get("decision") == "high":
+            raise AssistantError("模型判断为 high，不能发布正式报告")
+        if verdict.get("decision") not in ("low", "medium"):
+            raise AssistantError("模型判断 verdict 非法，不能发布正式报告")
+        data = json.loads(Path(data_artifact["path"]).read_text(encoding="utf-8"))
+        generate_payload = self._message_payload((ai.get("request") or {}).get("messages") or [])
+        if generate_payload.get("weekly_data") != data:
+            raise AssistantError("模型生成未绑定当前运行数据；请重新生成摘要")
+        summary = domain.apply_generated_summary(task["name"], draft, data)
+        gate = {
+            "provider": "byok",
+            "model": (ai.get("request") or {}).get("model") or "",
+            "generate_ai_run_id": ai["id"],
+            "judge_ai_run_id": latest["id"],
+            "verdict": verdict["decision"],
+            "reason": str(verdict.get("label") or verdict.get("decision")),
+            "summary_digest": summary_digest,
+            "core_digest": core,
+            "data_sha256": data_artifact["sha256"],
+            "draft_summary_sha256": draft_artifact["sha256"],
+            "judged_at": verdict.get("checked_at") or latest.get("finished_at"),
+        }
+        report, manifest = domain.build_report(task["name"], data, summary, gate=gate, draft=False)
+        contents = {
+            "weekly-summary.md": summary,
+            "weekly-report.md": report,
+            "weekly-report.json": json.dumps(manifest, ensure_ascii=False, indent=2),
+        }
+        artifacts = self.store.publish_model_bundle(task["id"], run["id"], contents)
+        self.store.finalize_model_publication(run["id"])
+        self.store.cleanup_run_storage(run["id"])
+        published = next(item for item in artifacts if item["name"] == "weekly-report.json")
+        self.store.add_event(
+            f"模型发布正式周报：{gate['model']} / {gate['verdict']} / judge {latest['id']}",
+            task_id=task["id"],
+            run_id=run["id"],
+        )
+        return published
 
     # ---------- context and prompts ----------
 
@@ -325,11 +387,14 @@ class Assistant:
         if run is None and task.get("latest_run_id"):
             run = self.store.get_run(task["latest_run_id"])
         steps = self.store.get_steps(run["id"]) if run else []
-        artifacts = self.store.list_artifacts(task_id=task["id"])
+        artifacts = self.store.list_artifacts(run_id=run["id"]) if run else self.store.list_artifacts(task_id=task["id"])
         checkpoints = self.store.get_checkpoints(run["id"]) if run else []
         return task, run, steps, artifacts, checkpoints
 
     def _messages(self, capability, task, run, steps, artifacts, checkpoints, instruction, trace=None):
+        data = next((a for a in artifacts if a["name"] == "weekly-data.json"), None)
+        draft_summary = next((a for a in artifacts if a["name"] == "weekly-summary.draft.md"), None)
+        latest_generated = self._latest_completed_generate(task["id"], run["id"] if run else None)
         payload = {
             "capability": capability,
             "task": {"id": task["id"], "name": task["name"], "steps": task["steps"], "status": task["status"]},
@@ -347,19 +412,32 @@ class Assistant:
             "checkpoints": [{"cursor": c["cursor"], "sha": c["sha"]} for c in checkpoints],
             "instruction": str(instruction or "")[:2000],
         }
-        if capability == "generate":
-            data = next((a for a in artifacts if a["name"] == "weekly-data.json"), None)
-            if data:
-                payload["weekly_data"] = json.loads(Path(data["path"]).read_text(encoding="utf-8"))
+        if data:
+            payload["weekly_data"] = json.loads(Path(data["path"]).read_text(encoding="utf-8"))
+        if run and data and draft_summary:
+            model_digest = (latest_generated.get("response") or {}).get("summary_digest", "") if latest_generated else ""
+            payload["current"] = {
+                "data_sha256": data["sha256"],
+                "draft_summary_sha256": draft_summary["sha256"],
+                "core_digest": domain.core_digest(task, run, data["sha256"], draft_summary["sha256"], model_digest or ""),
+            }
+        if capability == "judge" and latest_generated:
+            response = latest_generated.get("response") or {}
+            payload["pending_summary"] = {
+                "generate_ai_run_id": latest_generated["id"],
+                "summary_digest": response.get("summary_digest") or domain.digest(response.get("markdown", "")),
+                "markdown": response.get("markdown", "")[:12000],
+            }
         if capability == "plan":
             payload["trace"] = trace or []
             payload["allowed_tools"] = ["task_snapshot", "list_artifacts", "checkpoint_status"]
         system = (
             "你是 Run Harbor 的业务助手。只返回一个 JSON 对象，不要 Markdown 代码围栏。"
             "不得编造未在输入中出现的数字、文件名或状态。"
-            "判断: {decision: low|medium|high, label, score:0-100, reasons:[], evidence:[{kind,ref,quote}], needs_review:[]}。"
+            "判断: {decision: low|medium|high, label, score:0-100, reasons:[], evidence:[{kind,ref,quote}], needs_review:[]}；"
+            "若输入有 pending_summary，必须基于该模型摘要判断，不能另写摘要。"
             "解释: {markdown, sources:[{kind,ref,label}]}。"
-            "生成: {markdown, notes:[]}，数字必须沿用输入。"
+            "生成: {markdown, notes:[]}，数字必须沿用输入；此摘要将进入正式周报，只有模型生成并再次判断后才能发布。"
             "规划: {action: tool|finish, tool, args, summary}；只能使用 allowed_tools，不能请求 shell、SQL 或任意代码；"
             "已有足够信息时返回 finish。"
         )
@@ -367,6 +445,41 @@ class Assistant:
             {"role": "system", "content": system},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
         ]
+
+    def _latest_completed_generate(self, task_id, run_id):
+        if not task_id or not run_id:
+            return None
+        for item in self.store.list_ai_runs(task_id, limit=60):
+            response = item.get("response") or {}
+            if (
+                item["capability"] == "generate"
+                and item["status"] == "completed"
+                and item.get("run_id") == run_id
+                and response.get("generated_by") == "model"
+                and response.get("markdown")
+            ):
+                return item
+        return None
+
+    def _message_payload(self, messages):
+        try:
+            return json.loads(messages[-1]["content"])
+        except (IndexError, KeyError, TypeError, ValueError):
+            return {}
+
+    def _expected_binding(self, ai, messages):
+        if ai["capability"] != "judge":
+            return {}
+        payload = self._message_payload(messages)
+        pending = payload.get("pending_summary") or {}
+        current = payload.get("current") or {}
+        if not pending.get("generate_ai_run_id") or not pending.get("summary_digest") or not current.get("core_digest"):
+            return {}
+        return {
+            "generate_ai_run_id": pending["generate_ai_run_id"],
+            "summary_digest": pending["summary_digest"],
+            "core_digest": current["core_digest"],
+        }
 
     def _scope(self, cfg, messages, capability, task, run):
         return {
@@ -422,13 +535,19 @@ class Assistant:
             raise AssistantError("模型返回的顶层必须是对象")
         return value
 
-    def _validate(self, capability, value, ai):
+    def _validate(self, capability, value, ai, expected=None):
+        expected = expected or {}
         if capability == "judge":
             if value.get("decision") not in ("low", "medium", "high"):
                 raise AssistantError("判断结果 decision 无效")
             if not isinstance(value.get("reasons"), list):
                 raise AssistantError("判断结果缺少 reasons")
             value["generated_by"] = "model"
+            value["checked_at"] = domain.now_iso()
+            if expected:
+                value["generate_ai_run_id"] = expected["generate_ai_run_id"]
+                value["summary_digest"] = expected["summary_digest"]
+                value["core_digest"] = expected["core_digest"]
             return value
         if capability == "explain":
             if not isinstance(value.get("markdown"), str) or not value["markdown"].strip():
@@ -442,7 +561,10 @@ class Assistant:
                 raise AssistantError("生成结果缺少 markdown")
             if len(value["markdown"]) > 20000:
                 raise AssistantError("生成内容超过 20000 字符")
+            value["markdown"] = value["markdown"].strip()
             value["generated_by"] = "model"
+            value["summary_digest"] = domain.digest(value["markdown"])
+            value["formal_candidate"] = True
             return value
         if capability == "plan":
             action = value.get("action")

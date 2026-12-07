@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "run-harbor"
-version = "0.2.1"
-description = "长任务持久运行与恢复工作台"
+version = "0.3.0"
+description = "长任务持久运行与恢复工作台；正式周报由模型生成并判断后发布"
 requires-python = ">=3.10"
 dependencies = ["cryptography>=42"]
-authors = [{name = "罗之之"}]
+authors = [{name = "shiyi"}]
 
 [project.optional-dependencies]
 ui = ["playwright==1.49.1"]

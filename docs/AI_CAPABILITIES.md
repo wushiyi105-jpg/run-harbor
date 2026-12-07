@@ -1,8 +1,8 @@
-# AI 能力：Run Harbor 0.2.1
+# AI 能力：Run Harbor 0.3.0
 
 ## 目标任务
 
-**“这次周报运行能不能交付？”** 用户选中一个任务（可带最近一次运行），让助手判断风险、解释依据、生成交接摘要；资料不足时，规划能力通过只读业务工具先查任务快照、产物和检查点，再决定下一步。
+**“这次周报运行能不能生成正式结果，能不能交付？”** 用户选中一个任务（可带最近一次运行），让助手判断风险、解释依据、生成摘要；资料不足时，规划能力通过只读业务工具先查任务快照、产物和检查点，再决定下一步。正式周报不是“保存一段 AI 文案”：模型生成摘要和模型判断必须绑定同一任务/运行/摘要，才能发布。
 
 一个任务串起四项能力，业务对象是 `task_id` + `run_id`。
 
@@ -26,7 +26,7 @@
 - **输出**：`decision`（`low|medium|high`）、`label`、`score`（0–100）、`reasons`、`evidence`（`kind/ref/quote`）、`needs_review`。
 - **代码校验**：decision 枚举、reasons 列表、evidence 列表；证据 `ref` 必须是当前任务/运行/产物/检查点之一（页面展示原始值，不伪造）。
 - **页面**：助手页“判断”卡片；证据可展开。
-- **本地回退**：`local_judgment` 根据失败/中断/产物缺失给出规则结论，标 `generated_by=local_rules_v1`。
+- **本地回退**：`local_judgment` 根据失败/中断/产物缺失给出规则结论，标 `generated_by=local_rules_v1`、`draft=true`、`formal=false`；不能作为正式发布依据。
 
 ### 解释 explain
 
@@ -38,11 +38,21 @@
 
 ### 生成 generate
 
-- **输入**：任务、运行、产物；若存在 `weekly-data.json`，把其中总量/周数据一并放入上下文。
-- **输出**：`markdown`（≤20000 字符）、`notes`。
-- **代码校验**：markdown 非空、长度上限；数字要求沿用输入；保存时由 `domain.apply_generated_summary` 加“AI 生成摘要”边界和示例数据标记。
-- **页面**：结果卡“保存为运行产物”；保存后产物名 `ai-summary.md`，步骤号 900，可在任务/运行产物区下载。
-- **本地回退**：`local_summary` 生成规则摘要。
+- **输入**：任务、运行、当前运行产物；`weekly-data.json` 的总量/周数据、`weekly-summary.draft.md` 的草稿和当前核心摘要。
+- **输出**：`markdown`（≤20000 字符）、`notes`、`summary_digest`、`formal_candidate=true`。
+- **代码校验**：markdown 非空、长度上限；模型生成才写 `generated_by=model`，并计算摘要值；本地规则只写 `generated_by=local_rules_v1`、`draft=true`、`formal=false`。
+- **页面**：结果卡展示模型摘要；“生成并发布正式周报”入口。发布前必须有同一摘要的模型判断。
+- **正式进入结果**：模型摘要经 `domain.apply_generated_summary` 加“AI 生成摘要”边界和数据核对行，写入 `weekly-summary.md`，并由 `weekly-report.md/.json` 引用。
+- **本地回退**：`local_summary` 只作为摘要草稿，不产生正式摘要或发布门禁。
+
+## 正式发布门禁
+
+1. 当前运行先完成数据、摘要草稿和报告草稿步骤，状态进入 `awaiting_model`。
+2. 模型 `generate` 绑定当前任务、运行 attempt、`weekly-data.json` 哈希、`weekly-summary.draft.md` 哈希与模型摘要哈希，形成 `core_digest`。
+3. 模型 `judge` 的输入必须包含 `pending_summary`（模型摘要全文、`generate_ai_run_id`、摘要值），输出回写 `generate_ai_run_id`、`summary_digest`、`core_digest`、`verdict`。
+4. 用户点击“生成并发布正式周报”后，`apply_generate` 重新计算当前 `core_digest`，要求存在同一 `generate_ai_run_id`、同一 `summary_digest`、同一 `core_digest` 的已完成判断，且 decision 为 `low/medium`；`high`、非法输出、旧摘要、旧版本/attempt、缺失判断都拒绝。
+5. 通过后在一个事务内发布 `weekly-summary.md`、`weekly-report.md`、`weekly-report.json`；manifest 写 `formal=true`、`draft=false`、`publication_gate`（模型、verdict、generate/judge run id、摘要值、核心摘要、数据哈希）。
+6. 发布成功才把 `awaiting_model` 运行推进为 `completed`；模型失败只保留草稿，不覆盖旧正式产物。
 
 ### 规划 plan（有界工具循环）
 
@@ -88,7 +98,11 @@
 
 | 情况 | 表现 | 继续方式 |
 | --- | --- | --- |
-| 未配置模型 | 四项能力走本地规则，标 `local_rules_v1` | 配置模型后重新准备 |
+| 未配置模型 | 四项能力写 `local-draft`，标 `local_rules_v1`；运行停在 `awaiting_model` | 配置模型后重新准备生成/判断 |
+| 未判断就发布 | 返回“正式报告需要当前摘要的模型判断”，不发布 | 先运行「判断」 |
+| 判断绑定旧摘要/旧运行 | 返回“模型判断绑定的是旧摘要或旧运行状态”，不发布 | 对同一摘要重新判断 |
+| 判断为 high | 返回“模型判断为 high，不能发布正式报告” | 修正摘要或人工处理 |
+| 模型生成失败 | AI 运行失败；草稿保留，无正式产物，运行仍 `awaiting_model` | 修正配置后重新生成 |
 | Key 无效/限流/超时 | AI 运行失败，显示错误 | 修正设置或重新准备；不自动重发 |
 | 模型返回非 JSON/字段无效 | 解析/校验失败，AI 运行失败 | 重新准备；可改用本地规则 |
 | 工具越权 | 拒绝并标失败，写清“越过当前任务范围” | 重新准备，选择当前任务 |

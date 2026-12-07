@@ -11,9 +11,9 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 TITLE = "Run Harbor"
-TAGLINE = "长任务带检查点运行；中断后从最近检查点恢复，成品可下载。"
+TAGLINE = "长任务带检查点运行；模型生成并判断后才能发布正式周报。"
 KIND = "durable_run"
 
 TASK_STATUSES = (
@@ -21,11 +21,12 @@ TASK_STATUSES = (
     "queued",
     "running",
     "interrupted",
+    "awaiting_model",
     "failed",
     "completed",
     "cancelled",
 )
-ACTIVE_RUN_STATUSES = ("queued", "running", "interrupted")
+ACTIVE_RUN_STATUSES = ("queued", "running", "interrupted", "awaiting_model")
 FINAL_RUN_STATUSES = ("completed", "failed", "cancelled")
 MAX_STEPS = 20
 MAX_ATTEMPTS = 3
@@ -37,6 +38,7 @@ STATUS_LABELS = {
     "queued": "排队中",
     "running": "运行中",
     "interrupted": "已中断",
+    "awaiting_model": "等待模型",
     "failed": "失败",
     "completed": "已完成",
     "cancelled": "已取消",
@@ -112,6 +114,29 @@ def digest(value) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def core_digest(task: dict, run: dict, data_sha256: str, draft_summary_sha256: str, model_summary_sha256: str = "") -> str:
+    """Business-state fingerprint used to bind model generation and judgment.
+
+    It deliberately covers the task definition, the run identity/attempt and the
+    data/draft-summary hashes.  UI timestamps and mutable status strings are
+    excluded so the same business state keeps the same digest.
+    """
+    return digest(
+        {
+            "product": "run-harbor",
+            "task_id": task["id"],
+            "task_name": task["name"],
+            "steps": list(task["steps"]),
+            "checkpoint_every": int(task["checkpoint_every"]),
+            "run_id": run["id"],
+            "attempt": int(run["attempt"]),
+            "data_sha256": data_sha256,
+            "draft_summary_sha256": draft_summary_sha256,
+            "model_summary_sha256": model_summary_sha256,
+        }
+    )
+
+
 def step_handler(name: str) -> str:
     text = name.lower()
     if any(key in text for key in ("拉取", "数据", "data", "fetch")):
@@ -174,8 +199,21 @@ def local_summary(task_name: str, data: dict) -> dict:
     return {"markdown": "\n".join(lines), "trend": trend, "generated_by": "local_rules_v1"}
 
 
-def build_report(task_name: str, data: dict, summary: str) -> tuple[str, dict]:
+def build_report(task_name: str, data: dict, summary: str, gate: dict | None = None, draft: bool = False) -> tuple[str, dict]:
     totals = data["totals"]
+    status_lines = (
+        [
+            "",
+            "> **草稿状态**：本文件由本地规则生成，只用于检查流程；正式周报必须由模型生成摘要、模型判断并按当前运行绑定发布。",
+            "",
+        ]
+        if draft or not gate
+        else [
+            "",
+            f"> **模型发布**：{gate.get('model', '')} · verdict={gate.get('verdict', '')} · judge={gate.get('judge_ai_run_id', '')}",
+            "",
+        ]
+    )
     report = "\n".join(
         [
             f"# {task_name} · 批量周报成品",
@@ -183,7 +221,7 @@ def build_report(task_name: str, data: dict, summary: str) -> tuple[str, dict]:
             "## 交付说明",
             "",
             "本成品由 Run Harbor 的持久运行生成。数据来源标记为示例数据，导出时保留该标记。",
-            "",
+            *status_lines,
             "## 关键数字",
             "",
             "| 指标 | 数值 |",
@@ -202,15 +240,18 @@ def build_report(task_name: str, data: dict, summary: str) -> tuple[str, dict]:
             "| --- | ---: | ---: | ---: |",
         ]
         + [f"| {w['week']} | {w['reports']} | {w['blocked']} | {w['hours']} |" for w in data["weeks"]]
-        + ["", "---", "生成器：Run Harbor 0.2.1 · 示例数据，不代表真实经营结果。", ""]
+        + ["", "---", f"生成器：Run Harbor {VERSION} · 示例数据，不代表真实经营结果。", ""]
     )
     manifest = {
         "format": "run-harbor-weekly-report.v1",
         "task": task_name,
         "sample": True,
+        "draft": bool(draft or not gate),
+        "formal": bool(gate),
         "totals": totals,
         "weeks": data["weeks"],
         "checksum_source": "local_sample_v1",
+        "publication_gate": gate,
     }
     return report, manifest
 

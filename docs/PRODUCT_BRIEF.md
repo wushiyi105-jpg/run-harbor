@@ -1,4 +1,4 @@
-# 产品说明：Run Harbor 0.2.1
+# 产品说明：Run Harbor 0.3.0
 
 ## 1. 核心用户与使用时机
 
@@ -40,24 +40,30 @@
 
 ## 5. AI 助手
 
-本产品的一项完整任务：**“审视这次周报运行，判断能否交付，并生成一段交接摘要；如果信息不足，先查任务快照和产物再决定。”**
+本产品的一项完整任务：**“审视这次周报运行，判断能否生成正式结果并交付；如果信息不足，先查任务快照和产物再决定。”**
 
-- **判断**：根据任务、运行、步骤、产物和检查点，给出 `low/medium/high`、分数、理由、证据引用和待核实项。
+- **判断**：根据任务、运行、步骤、产物和检查点，给出 `low/medium/high`、分数、理由、证据引用和待核实项。正式发布时判断还绑定模型摘要全文与当前核心摘要。
 - **解释**：解释当前状态为什么是“可交付/需复核”，列出支撑来源和不确定性。
-- **生成**：生成可保存为 `ai-summary.md` 的交接摘要，数字只能沿用已有数据。
+- **生成**：模型生成可进入正式报告的摘要，数字只能沿用已有数据；本地规则只写标注草稿，不能发布。
 - **规划**：调用只读工具 `task_snapshot`、`list_artifacts`、`checkpoint_status`，读取真实结果后再决定下一步；最多 3 轮。
 
-未配置模型时四项能力都走本地规则，结果标 `generated_by=local_rules_v1`。配置模型后，外发前必须看到目标地址、模型、字段、完整 `messages`，确认一次只消费一次；规划每轮新增观察都重新确认。详细字段见 `docs/AI_CAPABILITIES.md`。
+未配置模型时四项能力都写 `local-draft`，结果标 `generated_by=local_rules_v1`、`draft=true`、`formal=false`。配置模型后，外发前必须看到目标地址、模型、字段、完整 `messages`，确认一次只消费一次；规划每轮新增观察都重新确认。详细字段见 `docs/AI_CAPABILITIES.md`。
 
 ## 6. 核心结果
 
-一次完成的运行实际产出：
+本地步骤完成时实际产出：
 
 - `weekly-data.json`：带 `sample: true` 的周报统计。
-- `weekly-summary.md`：本地规则摘要，可被 AI 生成摘要替代/补充。
-- `weekly-report.md`：人读报告。
-- `weekly-report.json`：含格式版本、总数、阻塞数、工时和产物清单的机器可读成品。
-- `weekly-report.zip`：任务下所有运行产物的整包下载。
+- `weekly-summary.draft.md`：本地规则摘要草稿，带草稿标记。
+- `weekly-report.draft.md`：人读报告草稿。
+- `weekly-report.draft.json`：草稿清单，`formal=false`，无发布门禁。
+- `weekly-report.zip`：任务下所有运行产物的整包下载，含草稿。
+
+运行随后停在 `awaiting_model`。正式发布只有在模型生成摘要、模型判断同一摘要、用户确认后，才写：
+
+- `weekly-summary.md`：模型摘要，带数据核对边界。
+- `weekly-report.md`：正式人读报告。
+- `weekly-report.json`：正式清单，`formal=true`、`draft=false`，含 `publication_gate`。
 
 ## 7. 产品差异
 
@@ -66,19 +72,20 @@
 - **PyErgon 0.8.1**：`@flow/@step` 装饰器 + SQLite 执行日志，完成步骤缓存、崩溃后从最后成功步骤恢复。借鉴“步骤级持久化 + 完成步骤不重复执行”的边界；本项目不引入装饰器框架，改成面向业务人员的任务/运行/步骤表和页面按钮。
 - **Pynenc 0.4.0**：调用状态机、runner 心跳、僵尸调用回收、SQLite/Redis 多后端。借鉴“租约过期检测中断”和“状态机可观察”；本项目保留单机 SQLite，并把恢复动作做成用户可点的“从检查点恢复”，而不是分布式 worker 编排。
 
-差异点：这两个项目是开发者库/任务系统，本项目是面向周报负责人的**成品工作台**，把运行、检查点、异常、产物、AI 交接摘要放在同一对象详情里，且所有 AI 外发有可见确认收据。
+差异点：这两个项目是开发者库/任务系统，本项目是面向周报负责人的**成品工作台**，把运行、检查点、异常、草稿/正式产物、AI 生成与判断放在同一对象详情里；正式成品必须通过模型生成+判断门禁，所有 AI 外发有可见确认收据。
 
 ## 8. AI 与规则
 
 | 项 | 规则 |
 | --- | --- |
-| 模型输入 | 任务名/步骤/状态、运行状态/游标/尝试次数/错误、步骤状态、产物名/字节/哈希、检查点游标/哈希、用户补充说明 |
-| 模型输出 | judge: `decision,label,score,reasons,evidence,needs_review`；explain: `markdown,sources`；generate: `markdown,notes`；plan: `action,tool,args,summary` |
+| 模型输入 | 任务名/步骤/状态、运行状态/游标/尝试次数/错误、步骤状态、产物名/字节/哈希、检查点游标/哈希、用户补充说明；判断额外包含 `pending_summary` 与 `core_digest` |
+| 模型输出 | judge: `decision,label,score,reasons,evidence,needs_review`，并绑定 `generate_ai_run_id,summary_digest,core_digest`；explain: `markdown,sources`；generate: `markdown,notes,summary_digest`；plan: `action,tool,args,summary` |
 | 代码校验 | JSON 顶层对象；判断枚举与 reasons/evidence；解释/生成 markdown 非空且生成不超过 20000 字符；规划只允许三个工具，任务 ID 必须等于当前任务，检查点只能读本次运行；轮数上限 3 |
-| 金额/日期/哈希 | 不由模型计算；报告总数、阻塞、工时来自 `domain`，产物哈希由 `hashlib` 计算 |
-| 模型不可用 | 四项能力保留本地规则；页面明确显示“未配置；当前使用本地规则”；不伪造 `generated_by=model` |
+| 金额/日期/哈希 | 不由模型计算；报告总数、阻塞、工时来自 `domain`，产物与摘要哈希由 `hashlib` 计算 |
+| 模型不可用 | 四项能力只写本地草稿；页面明确显示“未配置；正式报告不可用，只生成本地草稿”；不伪造 `generated_by=model`；运行停在 `awaiting_model` |
+| 发布门禁 | 必须同时有模型生成摘要、绑定同一摘要的 `low/medium` 判断、当前 `core_digest` 一致、用户确认；`high`/非法/旧摘要/旧 attempt/缺失判断均拒绝 |
 | 确认点 | 每次外发前展示 destination/model/fields/messages；确认后 `pending_ai` 置 used，重放返回“已使用或已作废” |
-| 失败 | 模型错误/解析失败把 AI 运行标 `failed` 并显示错误；用户可重新准备，不自动重发 |
+| 失败 | 模型错误/解析失败把 AI 运行标 `failed` 并显示错误；只保留草稿，不覆盖旧正式产物；用户可重新准备，不自动重发 |
 
 ## 9. 经营与维护
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0 — 2026-12-08
+
+- 核心模型门禁：本地摘要与报告只写 `weekly-summary.draft.md`、`weekly-report.draft.md/.json`，明确 `draft=true`、`formal=false`，不再生成正式周报。
+- 默认 `provider_mode=byok`；未配置端点/模型/Key 时四项能力写 `local-draft`，运行停在 `awaiting_model`，页面提示“模型任务不可用，等待配置”。
+- 正式发布要求模型 `generate` 绑定当前任务/运行/数据摘要，模型 `judge` 绑定同一摘要摘要值与核心摘要，verdict 为 `low/medium`，再由用户确认；正式产物 `weekly-summary.md`、`weekly-report.md`、`weekly-report.json` 含 `publication_gate`。
+- 模型失败、非法输出、旧摘要判断、旧运行 attempt 或配置漂移均拒绝发布；旧正式产物保留，运行可重新生成/判断。
+- 新增 `scripts/model_core_evidence.py` 五段合成 HTTP 证据；UI 证据改用本地合成端点走完生成、判断、发布、正式下载。
+- 测试补默认 BYOK 草稿、模型摘要+判断发布、缺失判断拒绝、高风险拒绝、模型失败保留草稿、核心摘要变化、`awaiting_model` 检查点与恢复。
+- 版本号 0.3.0；作者统一为 `shiyi`；旧 0.2.1 tag 不移动。
+
 ## 0.2.1 — 2026-12-07
 
 - 修复 RH-R1：外发确认绑定完整消息、URL、模型、Key 指纹和配置代际；确认与配置更新原子线性化；发送只使用确认快照；HTTP 重定向直接拒绝。

@@ -158,6 +158,7 @@ class Handler(BaseHTTPRequestHandler):
         latest = runs[0] if runs else None
         steps = STORE.get_steps(latest["id"]) if latest else []
         checkpoints = STORE.get_checkpoints(latest["id"]) if latest else []
+        publication = STORE.model_publication(latest["id"]) if latest else None
         return self._html(
             ui.task_page(
                 task,
@@ -166,6 +167,7 @@ class Handler(BaseHTTPRequestHandler):
                 checkpoints,
                 STORE.list_events(task_id=task_id, limit=30),
                 latest_steps=steps,
+                publication=publication,
                 flash=query.get("msg"),
                 error=query.get("error"),
             )
@@ -184,6 +186,7 @@ class Handler(BaseHTTPRequestHandler):
                 STORE.get_checkpoints(run_id),
                 STORE.list_artifacts(run_id=run_id),
                 STORE.list_events(run_id=run_id),
+                publication=STORE.model_publication(run_id),
                 flash=query.get("msg"),
                 error=query.get("error"),
             )
@@ -247,6 +250,8 @@ class Handler(BaseHTTPRequestHandler):
         artifacts = STORE.list_artifacts(task_id=task_id)
         if not artifacts:
             return self._error_page("该任务还没有可下载的产物。", 404)
+        runs = STORE.list_runs(task_id, limit=1)
+        publication = STORE.model_publication(runs[0]["id"]) if runs else None
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
             for artifact in artifacts:
@@ -255,7 +260,16 @@ class Handler(BaseHTTPRequestHandler):
                     archive.write(path, arcname=artifact["name"])
             archive.writestr(
                 "manifest.json",
-                json.dumps({"task": task["name"], "artifacts": [{"name": a["name"], "sha256": a["sha256"]} for a in artifacts]}, ensure_ascii=False, indent=2),
+                json.dumps(
+                    {
+                        "task": task["name"],
+                        "formal": bool(publication),
+                        "publication_gate": (publication["manifest"].get("publication_gate") if publication else None),
+                        "artifacts": [{"name": a["name"], "sha256": a["sha256"]} for a in artifacts],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
             )
         return self._send(
             200,
@@ -302,8 +316,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect(f"/app/assistant?task_id={task_id}&ai={prepared['ai_run']['id']}&capability={capability}")
             match = re.fullmatch(r"/app/assistant/confirm/([a-f0-9]{6,32})", path)
             if match:
-                result = ASSISTANT.confirm(match.group(1))
-                ai = result["ai_run"]
+                try:
+                    result = ASSISTANT.confirm(match.group(1))
+                    ai = result["ai_run"]
+                except (AssistantError, ValueError) as exc:
+                    pending = STORE.get_pending_ai(match.group(1))
+                    task_id = pending["task_id"] if pending else ""
+                    return self._redirect_query("/app/assistant", task_id=task_id, error=str(exc))
                 return self._redirect(f"/app/assistant?task_id={ai['task_id']}&ai={ai['id']}")
             match = re.fullmatch(r"/app/assistant/cancel/([a-f0-9]{6,32})", path)
             if match:
@@ -316,8 +335,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._redirect(f"/app/assistant?task_id={ai['task_id']}&pending={result['pending']['id']}&ai={ai['id']}&capability=plan")
             match = re.fullmatch(r"/app/assistant/apply/([a-f0-9]{6,32})", path)
             if match:
-                artifact = ASSISTANT.apply_generate(match.group(1))
-                return self._redirect_query(f"/app/tasks/{artifact['task_id']}", msg="AI 摘要已保存为运行产物")
+                try:
+                    artifact = ASSISTANT.apply_generate(match.group(1))
+                except (AssistantError, ValueError) as exc:
+                    ai = STORE.get_ai_run(match.group(1))
+                    return self._redirect_query("/app/assistant", task_id=ai["task_id"] if ai else "", error=str(exc))
+                return self._redirect_query(f"/app/tasks/{artifact['task_id']}", msg="模型已发布正式周报")
             if path == "/app/settings":
                 name = (form.get("display_name") or "").strip()
                 if not name or len(name) > 40:

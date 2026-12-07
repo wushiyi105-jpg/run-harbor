@@ -16,18 +16,24 @@ class EngineTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_weekly_report_end_to_end(self):
+    def test_weekly_report_end_to_end_is_draft_until_model_publishes(self):
         task = self.store.create_task("周报", ["拉取周报数据", "生成摘要", "导出周报"], 1)
         run = self.store.create_run(task["id"])
         finished = self.engine.advance_to_end(run["id"])
-        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(finished["status"], "awaiting_model")
         artifacts = {item["name"]: item for item in self.store.list_artifacts(run_id=run["id"])}
-        self.assertEqual(set(artifacts), {"weekly-data.json", "weekly-summary.md", "weekly-report.md", "weekly-report.json"})
+        self.assertEqual(
+            set(artifacts),
+            {"weekly-data.json", "weekly-summary.draft.md", "weekly-report.draft.md", "weekly-report.draft.json"},
+        )
         data = json.loads(Path(artifacts["weekly-data.json"]["path"]).read_text(encoding="utf-8"))
         self.assertTrue(data["sample"])
-        manifest = json.loads(Path(artifacts["weekly-report.json"]["path"]).read_text(encoding="utf-8"))
-        self.assertEqual(manifest["format"], "run-harbor-weekly-report.v1")
+        manifest = json.loads(Path(artifacts["weekly-report.draft.json"]["path"]).read_text(encoding="utf-8"))
+        self.assertTrue(manifest["draft"])
+        self.assertFalse(manifest["formal"])
+        self.assertIsNone(manifest["publication_gate"])
         self.assertEqual(manifest["totals"]["reports"], 141)
+        self.assertFalse(self.store.has_model_publication(run["id"]))
         checkpoints = self.store.get_checkpoints(run["id"])
         self.assertEqual(checkpoints[0]["state"]["steps"][0]["status"], "done")
 
@@ -76,9 +82,9 @@ class EngineTest(unittest.TestCase):
         self.store.interrupt_stale()
         self.store.resume_run(run["id"])
         finished = self.engine.advance_to_end(run["id"])
-        self.assertEqual(finished["status"], "completed")
+        self.assertEqual(finished["status"], "awaiting_model")
         names = [item["name"] for item in self.store.list_artifacts(run_id=run["id"])]
-        self.assertEqual(names.count("weekly-summary.md"), 1)
+        self.assertEqual(names.count("weekly-summary.draft.md"), 1)
 
 
 if __name__ == "__main__":

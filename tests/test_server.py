@@ -57,9 +57,10 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(status, 200)
         status, body = self._get(f"/api/runs/{run_id}")
         payload = json.loads(body)
-        self.assertEqual(payload["run"]["status"], "completed")
+        self.assertEqual(payload["run"]["status"], "awaiting_model")
         self.assertEqual(len(payload["artifacts"]), 4)
         status, page = self._get(f"/app/tasks/{task_id}")
+        self.assertIn("正式周报未发布", page)
         self.assertIn("下载全部 ZIP", page)
         artifact_id = payload["artifacts"][0]["id"]
         with urllib.request.urlopen(self.base + f"/app/artifacts/{artifact_id}") as response:

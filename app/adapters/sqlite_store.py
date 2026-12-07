@@ -248,7 +248,18 @@ class Store:
             conn.commit()
         return next(s for s in self.get_steps(run_id) if s["idx"] == idx)
 
-    def finish_step(self, run_id, idx, token, cursor, checkpoint_every, output, artifacts=None):
+    def finish_step(
+        self,
+        run_id,
+        idx,
+        token,
+        cursor,
+        checkpoint_every,
+        output,
+        artifacts=None,
+        final_status="completed",
+        final_note=None,
+    ):
         """Commit a step and publish only artifacts written under this lease.
 
         Artifact files become immutable versioned objects while this write
@@ -286,10 +297,21 @@ class Store:
                 if step_changed.rowcount != 1:
                     raise ValueError("步骤不在当前执行代际，不能写入完成状态")
                 finished = int(cursor) >= total
+                effective_status = final_status if finished else "running"
+                if finished and effective_status not in ("completed", "awaiting_model"):
+                    raise ValueError("最终运行状态无效")
                 run_changed = conn.execute(
                     "UPDATE runs SET cursor=?, status=?, lease_until=NULL, lease_token=NULL, heartbeat_at=?,"
-                    " finished_at=?, last_error=NULL WHERE id=? AND status='running' AND lease_token=?",
-                    (int(cursor), "completed" if finished else "running", now, now if finished else None, run_id, token),
+                    " finished_at=?, last_error=? WHERE id=? AND status='running' AND lease_token=?",
+                    (
+                        int(cursor),
+                        effective_status,
+                        now,
+                        now if finished else None,
+                        str(final_note)[:1000] if finished and final_note else None,
+                        run_id,
+                        token,
+                    ),
                 )
                 if run_changed.rowcount != 1:
                     raise ValueError("运行已被取消或新执行代际接管，不能写入完成状态")
@@ -298,13 +320,18 @@ class Store:
                     self._event(conn, f"已保存检查点：步骤 {cursor}", run_id=run_id)
                 self._event(
                     conn,
-                    "运行完成" if finished else f"步骤 {idx + 1} 完成",
+                    "运行完成"
+                    if effective_status == "completed"
+                    else "步骤完成，等待模型发布正式周报"
+                    if finished
+                    else f"步骤 {idx + 1} 完成",
                     task_id=run["task_id"],
                     run_id=run_id,
+                    level="warn" if effective_status == "awaiting_model" else "info",
                 )
                 conn.execute(
                     "UPDATE tasks SET status=?, updated_at=? WHERE id=?",
-                    ("completed" if finished else "running", now, run["task_id"]),
+                    (effective_status if finished else "running", now, run["task_id"]),
                 )
                 conn.commit()
             except Exception:
@@ -333,6 +360,144 @@ class Store:
                 raise ValueError("运行已被取消或新执行代际接管")
             conn.execute("UPDATE tasks SET status='completed', updated_at=? WHERE id=?", (now, run["task_id"]))
             self._event(conn, "运行完成", task_id=run["task_id"], run_id=run_id)
+            conn.commit()
+        return self.get_run(run_id)
+
+    def await_model(self, run_id, token, message):
+        """Finish local steps but refuse to claim the business result is complete."""
+        now = _now()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not run or run["status"] != "running" or run["lease_token"] != token or not self._lease_valid(run, now):
+                conn.rollback()
+                raise ValueError("领取已失效，不能进入等待模型")
+            total = conn.execute("SELECT COUNT(*) AS c FROM run_steps WHERE run_id=?", (run_id,)).fetchone()["c"]
+            changed = conn.execute(
+                "UPDATE runs SET status='awaiting_model', cursor=?, lease_until=NULL, lease_token=NULL,"
+                " heartbeat_at=?, finished_at=?, last_error=? WHERE id=? AND status='running' AND lease_token=?",
+                (int(total), now, now, str(message)[:1000], run_id, token),
+            )
+            if changed.rowcount != 1:
+                conn.rollback()
+                raise ValueError("运行已被取消或新执行代际接管")
+            conn.execute("UPDATE tasks SET status='awaiting_model', updated_at=? WHERE id=?", (now, run["task_id"]))
+            self._event(conn, str(message), task_id=run["task_id"], run_id=run_id, level="warn")
+            conn.commit()
+        return self.get_run(run_id)
+
+    def model_publication(self, run_id):
+        """Return the formal manifest only when its gate proves model publication."""
+        item = self.artifact_for_step(run_id, 900, "weekly-report.json")
+        if not item:
+            return None
+        try:
+            manifest = json.loads(Path(item["path"]).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        gate = manifest.get("publication_gate")
+        if not isinstance(gate, dict) or not gate.get("judge_ai_run_id") or not gate.get("summary_digest"):
+            return None
+        if manifest.get("formal") is not True:
+            return None
+        return {"manifest": manifest, "artifact": item}
+
+    def has_model_publication(self, run_id):
+        return self.model_publication(run_id) is not None
+
+    def publish_model_bundle(self, task_id, run_id, contents, step_index=900):
+        """Atomically publish the formal summary + report pair.
+
+        Model publication is a single logical business action: a partial summary
+        without its report, or a report whose summary is already a different
+        version, must never become visible.
+        """
+        if not isinstance(contents, dict) or not contents:
+            raise ValueError("正式发布内容不能为空")
+        prepared = []
+        for name, content in contents.items():
+            if not name or name in (".", "..") or Path(name).name != name or "/" in name or "\\" in name:
+                raise ValueError("产物名称无效")
+            raw = content if isinstance(content, bytes) else str(content).encode("utf-8")
+            prepared.append((name, raw))
+        published = []
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+                if not run or run["task_id"] != task_id:
+                    raise ValueError("运行不存在或不属于当前任务")
+                objects = self.data_dir / run_id / "objects"
+                objects.mkdir(parents=True, exist_ok=True)
+                for name, raw in prepared:
+                    target = objects / f"{int(step_index)}-{uuid.uuid4().hex[:12]}-{name}"
+                    temp = objects / f".tmp-{uuid.uuid4().hex}"
+                    temp.write_bytes(raw)
+                    os.replace(temp, target)
+                    published.append(target)
+                    digest = hashlib.sha256(raw).hexdigest()
+                    existing = conn.execute(
+                        "SELECT * FROM artifacts WHERE run_id=? AND step_index=? AND name=?",
+                        (run_id, int(step_index), name),
+                    ).fetchone()
+                    if existing:
+                        conn.execute(
+                            "UPDATE artifacts SET path=?, bytes=?, sha256=?, created_at=? WHERE id=?",
+                            (str(target), len(raw), digest, _now(), existing["id"]),
+                        )
+                    else:
+                        conn.execute(
+                            "INSERT INTO artifacts"
+                            " (id, run_id, task_id, step_index, name, path, bytes, sha256, created_at)"
+                            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                uuid.uuid4().hex[:12],
+                                run_id,
+                                task_id,
+                                int(step_index),
+                                name,
+                                str(target),
+                                len(raw),
+                                digest,
+                                _now(),
+                            ),
+                        )
+                    self._event(conn, f"正式产物已发布：{name}", task_id=task_id, run_id=run_id)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                for path in published:
+                    try:
+                        if path.exists():
+                            path.unlink()
+                    except OSError:
+                        pass
+                raise
+        return [self.artifact_for_step(run_id, step_index, name) for name, _ in prepared]
+
+    def finalize_model_publication(self, run_id):
+        """Mark a run complete once its formal model publication exists."""
+        now = _now()
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            if not run:
+                conn.rollback()
+                raise ValueError("运行不存在")
+            if run["status"] == "running" and self._lease_valid(run, now):
+                conn.rollback()
+                return self.get_run(run_id)
+            if run["status"] not in ("awaiting_model", "completed"):
+                conn.rollback()
+                return self.get_run(run_id)
+            total = conn.execute("SELECT COUNT(*) AS c FROM run_steps WHERE run_id=?", (run_id,)).fetchone()["c"]
+            conn.execute(
+                "UPDATE runs SET status='completed', cursor=?, lease_until=NULL, lease_token=NULL,"
+                " finished_at=?, last_error=NULL WHERE id=?",
+                (int(total), now, run_id),
+            )
+            conn.execute("UPDATE tasks SET status='completed', updated_at=? WHERE id=?", (now, run["task_id"]))
+            self._event(conn, "模型发布完成，运行完成", task_id=run["task_id"], run_id=run_id)
             conn.commit()
         return self.get_run(run_id)
 
@@ -1336,9 +1501,9 @@ class Store:
     def list_ai_runs(self, task_id=None, limit=20):
         with self._conn() as conn:
             if task_id:
-                rows = conn.execute("SELECT * FROM ai_runs WHERE task_id=? ORDER BY created_at DESC LIMIT ?", (task_id, int(limit))).fetchall()
+                rows = conn.execute("SELECT * FROM ai_runs WHERE task_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?", (task_id, int(limit))).fetchall()
             else:
-                rows = conn.execute("SELECT * FROM ai_runs ORDER BY created_at DESC LIMIT ?", (int(limit),)).fetchall()
+                rows = conn.execute("SELECT * FROM ai_runs ORDER BY created_at DESC, rowid DESC LIMIT ?", (int(limit),)).fetchall()
         return [self._ai_row(row) for row in rows]
 
     # ---------- row mapping ----------
