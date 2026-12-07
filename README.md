@@ -2,7 +2,7 @@
 
 长任务持久运行与恢复工作台。把批量周报拆成可观察步骤，按检查点保存进度；进程中断后从最近检查点恢复，失败可重试，取消会保留已完成部分。本地摘要与报告只写明确标注的草稿，正式周报必须由模型生成摘要、模型判断当前摘要与运行数据后，由用户确认发布。
 
-版本 `0.3.0`，Python 3.10+，标准库 HTTP + SQLite，无 Web 框架依赖。
+版本 `0.3.1`，Python 3.10+，标准库 HTTP + SQLite，无 Web 框架依赖。
 
 ## 能做什么
 
@@ -11,7 +11,7 @@
 - 服务启动时把租约过期的 `running` 运行标为 `interrupted`；从检查点恢复，检查点后的步骤重新执行，产物按唯一键幂等。
 - 取消未完成步骤；失败/中断运行可重试，保留已完成步骤和产物，最多 3 次尝试；重试与恢复在同一事务内按原状态和 attempt 条件化。
 - 周报切片产出 `weekly-data.json`、`weekly-summary.draft.md`、`weekly-report.draft.md`、`weekly-report.draft.json`；本地步骤完成后运行停在 `awaiting_model`，不会把草稿冒充正式成品。
-- 正式发布要求模型 `generate` 绑定当前任务/运行/数据摘要，模型 `judge` 绑定同一摘要摘要值与核心摘要，verdict 为 `low/medium`，再由用户点击发布确认；正式产物为 `weekly-summary.md`、`weekly-report.md`、`weekly-report.json`，含 `publication_gate`。
+- 正式发布要求模型 `generate` 绑定当前任务/运行/数据摘要，模型 `judge` 绑定同一摘要摘要值与核心摘要，verdict 为 `low/medium`，再由用户点击发布确认；正式产物为 `weekly-summary.md`、`weekly-report.md`、`weekly-report.json`，含 `publication_gate`。发布提交在单事务内重核当前任务/运行/产物哈希/生成/判断并重建文件，同时完成运行与任务；确认后快照变化拒绝旧发布，重复确认幂等，故障整体回滚。
 - 默认 `provider_mode=byok`；未配置端点/模型/Key 时显示“模型任务不可用，等待配置”，只写本地草稿，不产生正式周报。
 - 判断、解释、生成、有界工具规划四项 AI 能力；未配置模型时结果为 `local-draft`，标注 `generated_by=local_rules_v1` 与 `formal=false`。
 - 外发模型前展示目标地址、模型、字段、Key 指纹、配置代际与完整 `messages`；确认一次只消费一次，确认后改地址/模型/Key 会使旧确认失效；重定向直接拒绝。AI 运行持久化当前活动 attempt，旧轮次迟到回包、失败或重复确认不能改写新轮次或已完成结果。
@@ -31,7 +31,7 @@ uv run python -m app.cli --db data/app.db --data data/artifacts serve --port 876
 
 ```bash
 uv build --wheel
-pip install dist/run_harbor-0.3.0-py3-none-any.whl
+pip install dist/run_harbor-0.3.1-py3-none-any.whl
 run-harbor --help
 ```
 

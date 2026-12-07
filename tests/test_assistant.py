@@ -437,6 +437,129 @@ class AssistantTest(unittest.TestCase):
         self.assertEqual(self.store.get_run(self.run["id"])["status"], "completed")
         self.assertEqual(self.store.get_task(self.task["id"])["status"], "completed")
 
+    def _publish_fixture(self):
+        self._awaiting_run()
+        model = _FakeModel(
+            [
+                {"markdown": "# 周报摘要\n\n本周完成 141 份，阻塞 6 项。", "notes": ["使用输入数字"]},
+                self._judge_response(),
+            ]
+        )
+        self.addCleanup(model.close)
+        assistant = self._configure(model)
+        generated = assistant.prepare("generate", self.task["id"], run_id=self.run["id"])
+        assistant.confirm(generated["pending"]["id"])
+        judged = assistant.prepare("judge", self.task["id"], run_id=self.run["id"])
+        assistant.confirm(judged["pending"]["id"])
+        return assistant, generated, judged
+
+    def test_repeat_publication_is_idempotent(self):
+        assistant, generated, judged = self._publish_fixture()
+        first = assistant.apply_generate(generated["ai_run"]["id"])
+        second = assistant.apply_generate(generated["ai_run"]["id"])
+        self.assertEqual(first["id"], second["id"])
+        artifacts = self.store.list_artifacts(run_id=self.run["id"])
+        for name in ("weekly-summary.md", "weekly-report.md", "weekly-report.json"):
+            self.assertEqual(sum(1 for item in artifacts if item["name"] == name), 1)
+        manifest = json.loads(Path(second["path"]).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["publication_gate"]["judge_ai_run_id"], judged["ai_run"]["id"])
+        self.assertEqual(self.store.get_run(self.run["id"])["status"], "completed")
+
+    def test_data_change_after_checks_is_rejected(self):
+        assistant, generated, _ = self._publish_fixture()
+        original = self.store.publish_model_bundle
+
+        def mutate_data(task_id, run_id, contents, gate, step_index=900):
+            data = next(
+                item for item in self.store.list_artifacts(run_id=run_id) if item["name"] == "weekly-data.json"
+            )
+            payload = json.loads(Path(data["path"]).read_text(encoding="utf-8"))
+            payload["totals"]["reports"] += 1
+            Path(data["path"]).write_text(json.dumps(payload), encoding="utf-8")
+            return original(task_id, run_id, contents, gate, step_index)
+
+        self.store.publish_model_bundle = mutate_data
+        with self.assertRaisesRegex(ValueError, "数据"):
+            assistant.apply_generate(generated["ai_run"]["id"])
+        self.assertFalse(
+            any(item["name"] == "weekly-report.json" for item in self.store.list_artifacts(run_id=self.run["id"]))
+        )
+        self.assertEqual(self.store.get_run(self.run["id"])["status"], "awaiting_model")
+
+    def test_newer_judgment_after_checks_is_rejected(self):
+        assistant, generated, judged = self._publish_fixture()
+        old_judgment = self.store.get_ai_run(judged["ai_run"]["id"])
+        original = self.store.publish_model_bundle
+
+        def add_new_judgment(task_id, run_id, contents, gate, step_index=900):
+            self.store.create_ai_run(
+                task_id,
+                run_id,
+                "judge",
+                "completed",
+                old_judgment["mode"],
+                destination=old_judgment["destination"],
+                request=old_judgment["request"],
+                response=old_judgment["response"],
+            )
+            return original(task_id, run_id, contents, gate, step_index)
+
+        self.store.publish_model_bundle = add_new_judgment
+        with self.assertRaisesRegex(ValueError, "判断"):
+            assistant.apply_generate(generated["ai_run"]["id"])
+        self.assertFalse(
+            any(item["name"] == "weekly-report.json" for item in self.store.list_artifacts(run_id=self.run["id"]))
+        )
+
+    def test_two_barrier_publications_are_idempotent(self):
+        assistant, generated, _ = self._publish_fixture()
+        barrier = threading.Barrier(2)
+        original = self.store.publish_model_bundle
+        outcomes = []
+        errors = []
+
+        def synchronized(task_id, run_id, contents, gate, step_index=900):
+            barrier.wait(timeout=5)
+            return original(task_id, run_id, contents, gate, step_index)
+
+        def publish():
+            try:
+                outcomes.append(assistant.apply_generate(generated["ai_run"]["id"]))
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                errors.append(exc)
+
+        self.store.publish_model_bundle = synchronized
+        threads = [threading.Thread(target=publish) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(len(outcomes), 2)
+        self.assertEqual(errors, [])
+        self.assertEqual(outcomes[0]["id"], outcomes[1]["id"])
+        artifacts = self.store.list_artifacts(run_id=self.run["id"])
+        self.assertEqual(sum(1 for item in artifacts if item["name"] == "weekly-report.json"), 1)
+        self.assertEqual(self.store.get_run(self.run["id"])["status"], "completed")
+
+    def test_status_update_interruption_rolls_back_package(self):
+        assistant, generated, _ = self._publish_fixture()
+        with sqlite3.connect(self.store.path) as conn:
+            conn.execute(
+                "CREATE TRIGGER synthetic_complete_failure BEFORE UPDATE OF status ON runs"
+                " WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT,'synthetic completion failure'); END"
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            assistant.apply_generate(generated["ai_run"]["id"])
+        names = {item["name"] for item in self.store.list_artifacts(run_id=self.run["id"])}
+        self.assertNotIn("weekly-summary.md", names)
+        self.assertNotIn("weekly-report.md", names)
+        self.assertNotIn("weekly-report.json", names)
+        self.assertEqual(self.store.get_run(self.run["id"])["status"], "awaiting_model")
+        with sqlite3.connect(self.store.path) as conn:
+            conn.execute("DROP TRIGGER synthetic_complete_failure")
+        self.assertEqual(assistant.apply_generate(generated["ai_run"]["id"])["name"], "weekly-report.json")
+        self.assertEqual(self.store.get_run(self.run["id"])["status"], "completed")
+
     def test_apply_requires_same_summary_judgment(self):
         self._awaiting_run()
         model = _FakeModel([{"markdown": "# 摘要\n\n本周 141 份。", "notes": []}])

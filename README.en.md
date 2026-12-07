@@ -2,7 +2,7 @@
 
 A durable-run workbench for long report batches. Each task is split into observable steps, checkpoints persist the cursor and artifact hashes, interrupted runs resume from the latest checkpoint. Local summaries and reports are explicitly marked drafts; a formal weekly report requires model generation, a model judgment bound to the same run/summary, and a user publication confirmation.
 
-Version `0.3.0`, Python 3.10+, stdlib HTTP + SQLite, no web framework.
+Version `0.3.1`, Python 3.10+, stdlib HTTP + SQLite, no web framework. Formal publication rechecks the task/run/artifact hashes/generation/judgment and completes the run in one transaction; a changed snapshot is rejected, an identical repeat is idempotent, and a failed write rolls back the whole bundle.
 
 ## Main flow
 

@@ -360,8 +360,7 @@ class Assistant:
             "weekly-report.md": report,
             "weekly-report.json": json.dumps(manifest, ensure_ascii=False, indent=2),
         }
-        artifacts = self.store.publish_model_bundle(task["id"], run["id"], contents)
-        self.store.finalize_model_publication(run["id"])
+        artifacts = self.store.publish_model_bundle(task["id"], run["id"], contents, gate)
         self.store.cleanup_run_storage(run["id"])
         published = next(item for item in artifacts if item["name"] == "weekly-report.json")
         self.store.add_event(

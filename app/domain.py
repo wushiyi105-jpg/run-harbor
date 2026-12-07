@@ -11,7 +11,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 TITLE = "Run Harbor"
 TAGLINE = "长任务带检查点运行；模型生成并判断后才能发布正式周报。"
 KIND = "durable_run"

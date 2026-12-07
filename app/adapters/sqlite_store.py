@@ -405,15 +405,23 @@ class Store:
     def has_model_publication(self, run_id):
         return self.model_publication(run_id) is not None
 
-    def publish_model_bundle(self, task_id, run_id, contents, step_index=900):
-        """Atomically publish the formal summary + report pair.
+    def publish_model_bundle(self, task_id, run_id, contents, gate, step_index=900):
+        """Atomically recheck the publication snapshot, write the bundle and complete the run.
 
-        Model publication is a single logical business action: a partial summary
-        without its report, or a report whose summary is already a different
-        version, must never become visible.
+        ``Assistant.apply_generate`` performs the user-facing checks first.  Those
+        checks read the task, run, data/draft artifacts and model receipts through
+        separate connections, so a concurrent retry, an artifact rewrite or a new
+        judgment can land between the checks and the commit.  This method takes an
+        immediate write lock, re-reads every input, recomputes the core digest and
+        rebuilds the three files, then writes the artifacts and marks the run/task
+        complete in the same transaction.  A changed snapshot is rejected; an
+        identical repeat confirmation is idempotent.  A crash or failed statement
+        rolls the whole package back and removes the unregistered files.
         """
         if not isinstance(contents, dict) or not contents:
             raise ValueError("正式发布内容不能为空")
+        if not isinstance(gate, dict):
+            raise TypeError("正式发布门禁不能为空")
         prepared = []
         for name, content in contents.items():
             if not name or name in (".", "..") or Path(name).name != name or "/" in name or "\\" in name:
@@ -424,45 +432,144 @@ class Store:
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                if not task:
+                    raise ValueError("任务不存在")
                 run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
                 if not run or run["task_id"] != task_id:
                     raise ValueError("运行不存在或不属于当前任务")
-                objects = self.data_dir / run_id / "objects"
-                objects.mkdir(parents=True, exist_ok=True)
-                for name, raw in prepared:
-                    target = objects / f"{int(step_index)}-{uuid.uuid4().hex[:12]}-{name}"
-                    temp = objects / f".tmp-{uuid.uuid4().hex}"
-                    temp.write_bytes(raw)
-                    os.replace(temp, target)
-                    published.append(target)
-                    digest = hashlib.sha256(raw).hexdigest()
-                    existing = conn.execute(
-                        "SELECT * FROM artifacts WHERE run_id=? AND step_index=? AND name=?",
-                        (run_id, int(step_index), name),
-                    ).fetchone()
-                    if existing:
-                        conn.execute(
-                            "UPDATE artifacts SET path=?, bytes=?, sha256=?, created_at=? WHERE id=?",
-                            (str(target), len(raw), digest, _now(), existing["id"]),
-                        )
-                    else:
-                        conn.execute(
-                            "INSERT INTO artifacts"
-                            " (id, run_id, task_id, step_index, name, path, bytes, sha256, created_at)"
-                            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (
-                                uuid.uuid4().hex[:12],
-                                run_id,
-                                task_id,
-                                int(step_index),
-                                name,
-                                str(target),
-                                len(raw),
-                                digest,
-                                _now(),
-                            ),
-                        )
-                    self._event(conn, f"正式产物已发布：{name}", task_id=task_id, run_id=run_id)
+                if run["status"] not in ("awaiting_model", "completed"):
+                    raise ValueError("运行尚未进入等待模型或已完成，不能发布正式周报")
+
+                data_row = self._artifact_row_tx(conn, run_id, "weekly-data.json")
+                draft_row = self._artifact_row_tx(conn, run_id, "weekly-summary.draft.md")
+                if not data_row or not draft_row:
+                    raise ValueError("当前运行缺少数据或摘要草稿产物")
+                data_sha = self._actual_sha(data_row["path"])
+                draft_sha = self._actual_sha(draft_row["path"])
+                if data_sha != str(gate.get("data_sha256", "")):
+                    raise ValueError("当前运行数据在确认后已变化，请重新生成摘要")
+                if draft_sha != str(gate.get("draft_summary_sha256", "")):
+                    raise ValueError("当前摘要草稿在确认后已变化，请重新判断")
+
+                generate = conn.execute("SELECT * FROM ai_runs WHERE id=?", (gate.get("generate_ai_run_id"),)).fetchone()
+                if not generate or generate["capability"] != "generate" or generate["status"] != "completed":
+                    raise ValueError("模型生成记录不存在或未完成")
+                if generate["task_id"] != task_id or generate["run_id"] != run_id:
+                    raise ValueError("模型生成不属于当前任务/运行")
+                response = json.loads(generate["response"] or "{}")
+                draft_text = str(response.get("markdown") or "").strip()
+                if not draft_text or response.get("generated_by") != "model":
+                    raise ValueError("正式报告只接受模型生成的摘要")
+                summary_digest = domain.digest(draft_text)
+                if summary_digest != str(gate.get("summary_digest", "")):
+                    raise ValueError("模型摘要在确认后已变化，请重新判断")
+
+                task_value = {
+                    "id": task["id"],
+                    "name": task["name"],
+                    "steps": json.loads(task["steps"]),
+                    "checkpoint_every": int(task["checkpoint_every"]),
+                }
+                core = domain.core_digest(task_value, run, data_sha, draft_sha, summary_digest)
+                if core != str(gate.get("core_digest", "")):
+                    raise ValueError("任务/运行/数据/摘要快照在确认后已变化，请重新生成并判断")
+
+                latest = self._latest_publication_judgment_tx(
+                    conn, task_id, run_id, str(generate["id"])
+                )
+                if not latest:
+                    raise ValueError("正式报告需要当前摘要的模型判断")
+                if latest["id"] != str(gate.get("judge_ai_run_id", "")):
+                    raise ValueError("模型判断在确认后已变化，请重新确认")
+                verdict = latest["response"]
+                if verdict.get("summary_digest") != summary_digest or verdict.get("core_digest") != core:
+                    raise ValueError("模型判断绑定的是旧摘要或旧运行状态")
+                if verdict.get("decision") == "high":
+                    raise ValueError("模型判断为 high，不能发布正式报告")
+                if verdict.get("decision") not in ("low", "medium"):
+                    raise ValueError("模型判断 verdict 非法，不能发布正式报告")
+                if str(gate.get("verdict", "")) != str(verdict.get("decision", "")):
+                    raise ValueError("发布门禁结论与当前模型判断不一致")
+
+                data_value = json.loads(Path(data_row["path"]).read_text(encoding="utf-8"))
+                summary = domain.apply_generated_summary(task["name"], draft_text, data_value)
+                report, manifest = domain.build_report(task["name"], data_value, summary, gate=gate, draft=False)
+                content_map = dict(prepared)
+                if content_map.get("weekly-summary.md") != summary.encode("utf-8"):
+                    raise ValueError("正式摘要内容与当前模型摘要不一致")
+                if content_map.get("weekly-report.md") != report.encode("utf-8"):
+                    raise ValueError("正式报告内容与当前数据不一致")
+                try:
+                    manifest_payload = json.loads(content_map.get("weekly-report.json", b"{}").decode("utf-8"))
+                except ValueError as exc:
+                    raise ValueError("正式 manifest 不是合法 JSON") from exc
+                if manifest_payload != manifest:
+                    raise ValueError("正式 manifest 与当前数据/门禁不一致")
+
+                existing = self._artifact_row_tx(conn, run_id, "weekly-report.json", int(step_index))
+                if existing:
+                    try:
+                        existing_manifest = json.loads(Path(existing["path"]).read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        existing_manifest = {}
+                    existing_gate = existing_manifest.get("publication_gate") or {}
+                    if not self._same_publication_gate(existing_gate, gate):
+                        raise ValueError("当前运行已发布过另一份正式周报；拒绝重复发布")
+                    already = True
+                else:
+                    already = False
+
+                if not already:
+                    objects = self.data_dir / run_id / "objects"
+                    objects.mkdir(parents=True, exist_ok=True)
+                    for name, raw in prepared:
+                        target = objects / f"{int(step_index)}-{uuid.uuid4().hex[:12]}-{name}"
+                        temp = objects / f".tmp-{uuid.uuid4().hex}"
+                        temp.write_bytes(raw)
+                        os.replace(temp, target)
+                        published.append(target)
+                        digest = hashlib.sha256(raw).hexdigest()
+                        existing_artifact = conn.execute(
+                            "SELECT * FROM artifacts WHERE run_id=? AND step_index=? AND name=?",
+                            (run_id, int(step_index), name),
+                        ).fetchone()
+                        if existing_artifact:
+                            conn.execute(
+                                "UPDATE artifacts SET path=?, bytes=?, sha256=?, created_at=? WHERE id=?",
+                                (str(target), len(raw), digest, _now(), existing_artifact["id"]),
+                            )
+                        else:
+                            conn.execute(
+                                "INSERT INTO artifacts"
+                                " (id, run_id, task_id, step_index, name, path, bytes, sha256, created_at)"
+                                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (
+                                    uuid.uuid4().hex[:12],
+                                    run_id,
+                                    task_id,
+                                    int(step_index),
+                                    name,
+                                    str(target),
+                                    len(raw),
+                                    digest,
+                                    _now(),
+                                ),
+                            )
+                        self._event(conn, f"正式产物已发布：{name}", task_id=task_id, run_id=run_id)
+
+                now = _now()
+                total = conn.execute("SELECT COUNT(*) AS c FROM run_steps WHERE run_id=?", (run_id,)).fetchone()["c"]
+                changed = conn.execute(
+                    "UPDATE runs SET status='completed', cursor=?, lease_until=NULL, lease_token=NULL,"
+                    " finished_at=?, last_error=NULL WHERE id=? AND status IN ('awaiting_model','completed')",
+                    (int(total), now, run_id),
+                )
+                if changed.rowcount != 1:
+                    raise ValueError("运行状态在发布时已变化，请刷新后重试")
+                conn.execute("UPDATE tasks SET status='completed', updated_at=? WHERE id=?", (now, task_id))
+                if not already:
+                    self._event(conn, "模型发布完成，运行完成", task_id=task_id, run_id=run_id)
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -475,31 +582,43 @@ class Store:
                 raise
         return [self.artifact_for_step(run_id, step_index, name) for name, _ in prepared]
 
-    def finalize_model_publication(self, run_id):
-        """Mark a run complete once its formal model publication exists."""
-        now = _now()
-        with self._conn() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            run = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-            if not run:
-                conn.rollback()
-                raise ValueError("运行不存在")
-            if run["status"] == "running" and self._lease_valid(run, now):
-                conn.rollback()
-                return self.get_run(run_id)
-            if run["status"] not in ("awaiting_model", "completed"):
-                conn.rollback()
-                return self.get_run(run_id)
-            total = conn.execute("SELECT COUNT(*) AS c FROM run_steps WHERE run_id=?", (run_id,)).fetchone()["c"]
-            conn.execute(
-                "UPDATE runs SET status='completed', cursor=?, lease_until=NULL, lease_token=NULL,"
-                " finished_at=?, last_error=NULL WHERE id=?",
-                (int(total), now, run_id),
-            )
-            conn.execute("UPDATE tasks SET status='completed', updated_at=? WHERE id=?", (now, run["task_id"]))
-            self._event(conn, "模型发布完成，运行完成", task_id=run["task_id"], run_id=run_id)
-            conn.commit()
-        return self.get_run(run_id)
+    def _artifact_row_tx(self, conn, run_id, name, step_index=None):
+        if step_index is None:
+            return conn.execute(
+                "SELECT * FROM artifacts WHERE run_id=? AND name=? ORDER BY step_index DESC, rowid DESC LIMIT 1",
+                (run_id, name),
+            ).fetchone()
+        return conn.execute(
+            "SELECT * FROM artifacts WHERE run_id=? AND step_index=? AND name=?",
+            (run_id, int(step_index), name),
+        ).fetchone()
+
+    @staticmethod
+    def _actual_sha(path):
+        try:
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError as exc:
+            raise ValueError("发布快照文件不可读，请重新运行") from exc
+
+    @staticmethod
+    def _same_publication_gate(existing, expected):
+        keys = ("generate_ai_run_id", "judge_ai_run_id", "summary_digest", "core_digest", "verdict")
+        return all(str(existing.get(key, "")) == str(expected.get(key, "")) for key in keys)
+
+    def _latest_publication_judgment_tx(self, conn, task_id, run_id, generate_ai_run_id):
+        rows = conn.execute(
+            "SELECT * FROM ai_runs WHERE task_id=? AND run_id=? AND capability='judge'"
+            " AND status='completed' ORDER BY created_at DESC, rowid DESC LIMIT 60",
+            (task_id, run_id),
+        ).fetchall()
+        for row in rows:
+            try:
+                response = json.loads(row["response"] or "{}")
+            except ValueError:
+                continue
+            if str(response.get("generate_ai_run_id", "")) == generate_ai_run_id:
+                return {"id": row["id"], "response": response}
+        return None
 
     def fail_step(self, run_id, idx, token, message):
         now = _now()

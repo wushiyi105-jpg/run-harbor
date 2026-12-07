@@ -20,7 +20,7 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
-from app import server
+from app import domain, server
 
 
 class StubModel(BaseHTTPRequestHandler):
@@ -293,7 +293,7 @@ def main():
 
         manifest = {
             "product": "run-harbor",
-            "version": "0.3.0",
+            "version": domain.VERSION,
             "generated_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(timespec="seconds"),
             "task_id": task_id,
             "run_id": run_id,
