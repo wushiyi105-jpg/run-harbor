@@ -248,6 +248,10 @@ def main():
             failed_run = page.url.rstrip("/").split("/")[-1]
             page.get_by_role("button", name="推进下一步").click()
             page.wait_for_load_state("networkidle")
+            assert "操作没有完成" in page.locator("body").inner_text()
+            assert "数据步骤" in page.locator("body").inner_text()
+            page.goto(base + f"/app/tasks/{failed_task}")
+            page.wait_for_load_state("networkidle")
             assert "失败" in page.locator("body").inner_text()
             shot(page, "21-task-failed-1280.png", f"/app/tasks/{failed_task}", 1280)
 
